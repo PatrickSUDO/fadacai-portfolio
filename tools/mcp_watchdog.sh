@@ -25,10 +25,21 @@ if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt "$ROTATE_BYTES" ]; then
     mv "$LOG" "${LOG}.bak"
 fi
 
+# launchd 只給 /usr/bin:/bin:/usr/sbin:/sbin，找不到 Homebrew 的 docker。
+# 2026-11-30 案：docker 指令找不到（exit 127）被當成「daemon 沒在跑」，
+# 每 5 分鐘 open -a Docker 一次，把 Docker Desktop 拉到前景、搶走全螢幕遊戲的焦點。
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+if ! command -v docker >/dev/null 2>&1; then
+    log "❌ 找不到 docker 指令（PATH=$PATH）— 不開 Docker Desktop，直接結束"
+    exit 1
+fi
+
 # ── Check Docker daemon ─────────────────────────────────────────────────────
 if ! docker info >/dev/null 2>&1; then
     log "⚠️  Docker daemon not running — opening Docker Desktop"
-    open -a Docker
+    # -g：在背景開，不搶前景；-j：不顯示視窗
+    open -g -j -a Docker
     log "   Waiting 20s for Docker to start..."
     sleep 20
     if ! docker info >/dev/null 2>&1; then
