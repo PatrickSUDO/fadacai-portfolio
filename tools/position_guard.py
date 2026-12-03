@@ -99,6 +99,9 @@ R32_ADMIN_SLUGS = ("auto-exec", "bcs-close", "options", "pair", "reentry")   # �
 # R36（2026-10-20 用戶「SMH/VOO 換弱倉還有嗎」）：持倉版基準門檻——90 日對基準 ETF 落後 ≥ R36_RS_PP 且 修正非 up>down 且 收盤 <SMA50
 # → 標「基準替代候選」，下次 review 跑 365d EV：EV < hurdle − 10pp → 賣出換成該基準 ETF（不是現金），ETF 佔「基準替代格」不計 18 檔
 R36_RS_PP = -10.0
+# R38 衝突裁決（2026-12-03）：左側分批部位在「建倉期」（第一批起 R38_PHASE_DAYS 天內、未減碼）不進 R29a 殘倉時鐘、R29c 最弱兩檔、R29d 輪動比較——
+# 這三條都是用價格落後把部位請出場，等於變相價格停損；買方限制（名額、財報窗、R28a 鎖、10% 硬線）照舊全部適用。建倉期過了回到一般認列桶規則。
+R38_PHASE_DAYS = 183
 
 
 # R25 修訂（2026-09-14）：sleeve 目標 6%、帶 4–8%；ETF 自峰 −10% → 減至 4%；帳戶自 sleeve 建立後峰值 −10% → 賣一半換子彈；GLD/XLE 套 R8 梯級
@@ -106,7 +109,7 @@ SLEEVE_TARGET, SLEEVE_LO, SLEEVE_HI, SLEEVE_ETF_DD, SLEEVE_ACCT_DD = 6.0, 4.0, 8
 SLEEVE_HALF_RESET_DD = -5.0  # 賣半期間解除：帳戶回升到 sleeve 建立後峰值 −5% 以內
 FUND = ROOT / "briefing-out" / "cache" / "fundamentals-snapshot.json"
 # H11（2026-09-17）：板塊相對 RS——軟體對 IGV、半導體/硬體對 SMH、其餘對 SPY；R29c 排序仍用 SPY，這欄只顯示與影子計分
-SECTOR_ETF = {"IGV": {"CRM", "CRWD", "PLTR", "TWLO", "DDOG", "SNPS", "NOW", "TEAM", "WDAY", "ZS", "NET", "SNOW", "MDB", "INTU", "ADBE", "PANW", "HUBS", "SHOP", "MSFT", "ORCL"},
+SECTOR_ETF = {"IGV": {"CRM", "CRWD", "PLTR", "TWLO", "DDOG", "SNPS", "NOW", "TEAM", "WDAY", "ZS", "NET", "SNOW", "MDB", "INTU", "ADBE", "PANW", "HUBS", "SHOP", "MSFT", "ORCL", "FROG"},
               "SMH": {"MU", "NVDA", "AVGO", "AMD", "LRCX", "CRDO", "LITE", "ANET", "CLS", "DIOD", "ONTO", "COHR", "MRVL", "TSM", "KLAC", "AMAT", "ASML", "ARM", "SNDK"}}
 MARKS = ROOT / "research" / "equity-marks.json"
 
@@ -606,6 +609,7 @@ def build_state(*, sync_alerts=False):
     # R24（2026-09-04）：現金停泊工具（SGOV/BIL）視同現金——不佔名額、不進桶別/R23/旗標檢查
     cash_eq = set(roster.get("cash_equivalents", []))
     max_pos = roster.get("max_positions", 18)
+    ls_pos = _load_json(ROOT / "research" / "leftside-list.json", {}).get("positions") or {}   # R38 左側分批部位
     cap_pct = roster.get("single_position_cap_pct", 10.0)
 
     rows, gaps = [], []
@@ -698,6 +702,15 @@ def build_state(*, sync_alerts=False):
 
         # ── R28（CRDO 案）──
         up, down = rev_30d(fund, sym)
+        ls_rec = ls_pos.get(sym)
+        try:
+            ls_age = (today - dt.date.fromisoformat(ls_rec["t1_date"])).days if ls_rec else None
+        except (KeyError, TypeError, ValueError):
+            ls_age = None
+        ls_building = bool(ls_rec and cum_sold <= 0 and ls_age is not None and ls_age <= R38_PHASE_DAYS)
+        # R38 出場：30 日修正轉淨下修 → 旗標。R14 贏：30 天窗內只停止加批、不賣（<1 個月持有兩年合計 −$19.5k）
+        if ls_rec and cum_sold <= 0 and up is not None and down is not None and down > up and not r14_locked and not fl:
+            gaps.append(f"{sym}: R38 左側部位 30 日修正轉淨下修（{up:g}↑:{down:g}↓）→ 開旗標 deadline ≤ 15 交易日：清倉或明文留下的理由（不看價格，只看修正）")
         # ── R32 信念桶退場（2026-10-20 用戶）：信念 = 讓它 run，但「真的不行」要有機械出口 ──
         #   a) 每檔信念桶必須有一個待驗的 thesis gate（不含 auto-exec / 選擇權管理 / pair / 撿回類），否則缺口
         #   b) 退場觸發（任一）→ 當日降認列（roster.json）+ 旗標 deadline ≤15 交易日；降級後 R8/R23 立即生效：
@@ -809,9 +822,12 @@ def build_state(*, sync_alerts=False):
             # 這是 H10 ≤2% 起手 × R29a <1.5% × R14 30 天三條定義互咬，不是判斷錯。starter 補倉走登錄的
             # 回檔/走強分支，不走時鐘；R14 窗過後仍 <1.5% 才回到殘倉條款。
             is_starter = bool(r14_locked and cum_sold <= 0)
+            # R38（2026-12-03）：左側分批部位每批 1%、等第三批（站回 SMA50）才補，批與批之間常超過 30 天——未減碼期間不算殘倉
+            if not is_starter and ls_building:
+                is_starter = True
             ok_flag = [f for f in fl if f.get("deadline") and (dt.date.fromisoformat(f["deadline"]) - today).days <= R29_TAIL_CAL_DAYS]
             if is_starter:
-                r29a_note = f"R29a starter 豁免（R14 窗內、未減碼，{weight:.1f}% 補倉走分支不走 10 日時鐘）"
+                r29a_note = f"R29a starter 豁免（R14 窗內或 R38 左側分批、未減碼，{weight:.1f}% 補倉走分支不走 10 日時鐘）"
             elif not ok_flag:
                 gaps.append(f"{sym}: R29a 認列桶殘倉 {weight:.1f}% < {R29_TAIL_PCT}% 不配名額 → 10 個交易日內補到 ≥{R29_REBUILD_PCT:g}%（thesis 確認且未 R28a 鎖）或清倉；開旗標 deadline ≤ {(today + dt.timedelta(days=R29_TAIL_CAL_DAYS)).isoformat()}")
         if bucket == "認列":
@@ -861,6 +877,7 @@ def build_state(*, sync_alerts=False):
             "symbol": sym, "bucket": bucket, "qty": v["qty"], "unit_cost": round(cost, 2),
             "conviction_exit": conviction_exit,
             "bench_swap_candidate": bench_swap,
+            "leftside_building": ls_building,
             "rs90_vs_spy_pct": round(rs90, 1) if rs90 is not None else None, "rev_up_30d": up, "rev_down_30d": down,
             "sector_etf": sec_etf, "rs90_vs_sector_pct": round(rs90_sec, 1) if rs90_sec is not None else None,
             "ema200": round(mf["ema200"], 2) if mf.get("ema200") else None, "above_ema200": above_e200,
@@ -889,7 +906,7 @@ def build_state(*, sync_alerts=False):
     passive |= set(roster.get("exiting", [])) | set(roster.get("benchmark_slots", []))
     n = len([r for r in rows if r["symbol"] not in passive])  # R25：被動 sleeve ETF 不計檔數
     # R29c：認列桶最弱兩檔（90d RS vs SPY 由弱到強，同 RS 看 revision 淨值）——換手只准換這兩檔
-    harvest_rows = [r for r in rows if r["bucket"] == "認列" and r.get("rs90_vs_spy_pct") is not None]
+    harvest_rows = [r for r in rows if r["bucket"] == "認列" and r.get("rs90_vs_spy_pct") is not None and not r.get("leftside_building")]
     ranked = sorted(harvest_rows, key=lambda r: (r["rs90_vs_spy_pct"], (r.get("rev_up_30d") or 0) - (r.get("rev_down_30d") or 0)))
     weakest_two = [{"symbol": r["symbol"], "rs90_vs_spy_pct": r["rs90_vs_spy_pct"], "rev": f"{r.get('rev_up_30d') or 0:g}↑:{r.get('rev_down_30d') or 0:g}↓",
                     "weight_pct": r["weight_pct"], "unrealized_pct": r["unrealized_pct"],
@@ -932,7 +949,7 @@ def build_state(*, sync_alerts=False):
             exits_60d[f["symbol"]] = f["date"]
     held_scores = []
     for r in rows:
-        if r["bucket"] != "認列" or r["r14_locked"] or r.get("in_earnings_window"):
+        if r["bucket"] != "認列" or r["r14_locked"] or r.get("in_earnings_window") or r.get("leftside_building"):
             continue
         s = _score(r["symbol"], mkt.get(r["symbol"]), r.get("rev_up_30d"), r.get("rev_down_30d"), None, _pin(r["symbol"]))
         if s is not None:

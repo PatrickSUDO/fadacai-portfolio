@@ -87,6 +87,8 @@ EV_RUNS_PER_DAY = 6                      # 2026-11-14 用戶「多檔一點」�
 EV_RETRY_DAYS = 3                        # 無人值守分析失敗後隔幾天再試
 STARTER_PCT, STARTER_CAP_USD = 0.02, 3000.0   # H10 起手 ≤2%；$3,000 = T6.5 無人值守新增曝險上限
 STARTER_PCT_RICH = 0.015                 # priced_in_pct > +150% 的名字
+STARTER_PCT_LEFTSIDE = 0.01              # R38（2026-12-03 用戶）：左側名單（警報 id 結尾 -ls-watch）分三批、每批 1%、單檔上限 3%
+LEFTSIDE_POOL_MAX = 4                    # R38 衝突裁決（2026-12-03）：左側部位同時最多 4 檔（算在 18 檔名額內），滿了不再開第一批
 CASH_BUFFER = 8000.0                     # R24 固定緩衝
 EARNINGS_BLACKOUT_DAYS = 2               # R18 財報 ±48 小時
 ASK_EXPIRE_DAYS = 5
@@ -434,6 +436,11 @@ def classify(tk: str, c: dict, close: float | None, *, pos: dict, st: dict, toda
     n_pos, max_pos = pos.get("n_positions") or 0, pos.get("max_positions") or 18
     if n_pos >= max_pos:
         return done("blocked", f"名額滿（{n_pos}/{max_pos}），要先砍一檔" + ev_note)
+    if str(c.get("alert_id") or "").endswith("-ls-watch"):
+        held_now = {p.get("symbol") for p in pos.get("positions") or []}
+        ls_held = sorted(set((jload(ROOT / "research" / "leftside-list.json", {}) or {}).get("positions") or {}) & held_now)
+        if len(ls_held) >= LEFTSIDE_POOL_MAX:
+            return done("blocked", f"左側部位已有 {len(ls_held)} 檔（上限 {LEFTSIDE_POOL_MAX}：{'、'.join(ls_held)}）" + ev_note)
     if next_e and 0 <= (date.fromisoformat(next_e) - today).days <= EARNINGS_BLACKOUT_DAYS:
         return done("blocked", f"財報 {next_e} 在 ±48 小時內" + ev_note)
     sg = (pos.get("sector_gate") or {}).get(bench if bench in ("SMH", "IGV") else "SPY") or {}
@@ -451,6 +458,8 @@ def classify(tk: str, c: dict, close: float | None, *, pos: dict, st: dict, toda
 def starter(row: dict, pos: dict) -> dict:
     total = pos.get("total_account_value") or 0
     pct = STARTER_PCT_RICH if (row.get("priced_in_pct") or 0) > 150 else STARTER_PCT
+    if str(row.get("alert_id") or "").endswith("-ls-watch"):
+        pct = STARTER_PCT_LEFTSIDE
     budget = min(total * pct, STARTER_CAP_USD)
     px = row["close"]
     sh = int(budget // px) if px else 0

@@ -50,6 +50,16 @@ gate scan || { log "scan #1 failed rc=$?"; tg "⚠️ 撿回閘門沒跑成（${
 
 QUEUE=""
 [[ "${REENTRY_EV_ANALYZE:-1}" == "1" ]] && QUEUE=$(python3 "$SCRIPT_DIR/reentry_gate.py" queue)
+# 左側名單（2026-12-03 用戶「你想辦法挖掘、維護名單」）：獲利預估上修、股價落後的名字，每晚最多補算 LEFTSIDE_EV_MAX 檔的 1 年期望報酬
+# （排在撿回候選之後、不重複）；算完由 leftside_scan.py sync-alerts 在過門檻價掛靜音觀察警報。LEFTSIDE_EV_MAX=0 關閉。
+if [[ "${REENTRY_EV_ANALYZE:-1}" == "1" && "${LEFTSIDE_EV_MAX:-4}" != "0" ]]; then
+  # 名單超過 7 天沒重算就重算一次（約 5–10 分鐘；條件消失的名字自動掉出），失敗沿用舊名單
+  perl -e 'alarm shift; exec @ARGV' 1500 uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/leftside_scan.py" scan --max-age-days 7 \
+    >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "leftside scan failed (non-fatal)"
+  for T in $(python3 "$SCRIPT_DIR/leftside_scan.py" queue --max "${LEFTSIDE_EV_MAX:-4}" 2>> "$LOG_DIR/reentry-ev-runner.err" || true); do
+    [[ " $QUEUE " == *" $T "* || $'\n'"$QUEUE"$'\n' == *$'\n'"$T"$'\n'* ]] || QUEUE="$QUEUE $T"
+  done
+fi
 CLAUDE_TIMEOUT="${REENTRY_EV_TIMEOUT:-2400}"
 # 允許清單：分析會用到的資料工具（專案設定未列的 MCP 工具在無人值守模式下預設被拒，所以要明列）。
 ALLOW=(
@@ -99,6 +109,8 @@ if [[ -n "$QUEUE" ]]; then
   log "scan #2"
   gate scan || log "scan #2 failed rc=$?"
 fi
+python3 "$SCRIPT_DIR/leftside_scan.py" sync-alerts >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "leftside sync-alerts failed (non-fatal)"
+python3 "$SCRIPT_DIR/leftside_scan.py" tranches >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "leftside tranches failed (non-fatal)"
 python3 "$SCRIPT_DIR/reentry_gate.py" status >> "$LOG" 2>&1
 log "ask（決定卡 → Telegram 按鈕）"
 python3 "$SCRIPT_DIR/tg_flag_decisions.py" ask >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "tg_flag_decisions ask failed (non-fatal)"

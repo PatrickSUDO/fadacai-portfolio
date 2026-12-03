@@ -230,6 +230,8 @@ step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/discovery_scan.py" sc
   >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" || log "discovery_scan failed (non-fatal)"
 step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/discovery_scan.py" enrich >> "$LOG_DIR/launchd.log" 2>&1 || log "discovery enrich failed (non-fatal)"
 step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/discovery_scan.py" score >> "$LOG_DIR/launchd.log" 2>&1 || true
+# 左側名單（2026-12-03）：獲利預估上修、股價落後——名單重算在收盤後的 reentry_ev_runner.sh（不佔早上簡報時間），這裡只做每日補計分
+step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/leftside_scan.py" score >> "$LOG_DIR/launchd.log" 2>&1 || true
 
 # Order snapshot must run daily and cannot be backfilled: Firstrade's order_status
 # endpoint returns ONLY resting orders, so an order placed and filled between two
