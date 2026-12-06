@@ -286,6 +286,7 @@ launchd 路徑下 `tools/briefing_runner.sh` 已預取此兩項；**手動執行
 ```bash
 python3 tools/shadow_signals.py flag          # A4 高估旗標，記錄不阻擋
 python3 tools/trade_ledger.py snapshot-orders # 在掛單快照（歸因 ground truth）
+python3 tools/bench_maintain.py run          # R39 候補池機械維護（要先有當天的 L1／L2 基本面：`fetch_fundamentals.py --ticker "$(python3 tools/bench_maintain.py tickers)"`）；當日有自動淘汰 → plan.md 標記區「候補池（R39）」那行會寫出來，Key Alerts 照抄一行（只陳列，不用做事）
 python3 tools/position_guard.py --sync-alerts --render-plan   # 持倉守門（2026-09-02 P3）：R14 天數/R23 arm+警報同步/R8 GTC 缺口/>10%/檔數/財報窗/桶別缺口 → 渲染 plan.md 標記區；exit 2 = 有缺口 → 缺口逐條進 Key Alerts（不得省略）
 python3 tools/trade_ledger.py orders          # 讀回：死單 + 不在 plan 的在掛單
 python3 tools/rule_stats.py ledger-audit --check   # 規則帳本一致性；launchd 路徑 runner 已預跑（失敗直接推 Telegram），手動 briefing 才需自己跑；exit 2 → 違規逐條進 Key Alerts

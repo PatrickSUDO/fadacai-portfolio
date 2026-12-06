@@ -122,6 +122,20 @@ step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/fetch_fundamentals.py
   >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
   || log "fundamentals refresh failed (non-fatal, briefing continues with stale/missing cache)"
 
+# R39（2026-12-06 用戶「每天替 L2 抓基本面，但要有機制維護 L2 大小」）：L1／L2 候補不在持倉名單裡，上面那步不會抓到它們，
+# 守門程式的汰弱換強比分因此一直是空的。這裡補抓（併進同一份快取），名單由 bench_maintain 的上限約束（最多 L1 3 + L2 12 檔）；
+# 抓完馬上跑一次機械維護：淨下修／覆蓋不足連 5 個交易日、與左側名單重複、超過上限 → 自動移出 bench.json。不發訊息。
+BENCH_TICKERS=$(python3 "$SCRIPT_DIR/bench_maintain.py" tickers 2>> "$LOG_DIR/launchd.err" || true)
+if [[ -n "$BENCH_TICKERS" ]]; then
+  log "Refreshing fundamentals for bench pool ($BENCH_TICKERS)..."
+  step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/fetch_fundamentals.py" --ticker "$BENCH_TICKERS" \
+    >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
+    || log "bench fundamentals refresh failed (non-fatal; bench_maintain 當天不計連續天數)"
+fi
+log "Bench pool maintenance (R39, bench_maintain.py)..."
+python3 "$SCRIPT_DIR/bench_maintain.py" run >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
+  || log "bench_maintain failed (non-fatal)"
+
 log "Refreshing news cache (EODHD raw articles)..."
 step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/fetch_news.py" \
   >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \

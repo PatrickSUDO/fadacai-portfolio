@@ -630,6 +630,8 @@ def build_state(*, sync_alerts=False):
     dup_ls = sorted(s for s in bench_cfg.get("L2", []) if s in ls_members)
     if pool_cap and dup_ls:
         gaps.append(f"R39 候補池 L2 與左側名單重複 {dup_ls} → 自 bench.json L2 移除（左側名單已接管）")
+    pool_info = {"L1": len(bench_cfg.get("L1", [])), "L2": len(bench_cfg.get("L2", [])), "parked": len(bench_cfg.get("parked") or {}),
+                 "cap": pool_cap, "maintain": _load_json(ROOT / "briefing-out" / "cache" / "bench-maintain.json", {})}
     live_alert_ids = {a.get("id") for a in alerts.get("alerts", [])
                       if a.get("status") not in ("triggered", "disabled")
                       and (not a.get("expires") or a["expires"] >= today.isoformat())}
@@ -973,12 +975,13 @@ def build_state(*, sync_alerts=False):
         s = _score(r["symbol"], mkt.get(r["symbol"]), r.get("rev_up_30d"), r.get("rev_down_30d"), None, _pin(r["symbol"]))
         if s is not None:
             held_scores.append((s, r["symbol"]))
-    bench_scores = []
+    bench_scores, bench_all = [], []
     for b in bench:
         up_, down_, n_ = _rev_n(b)
         s = _score(b, mkt.get(b), up_, down_, n_, _pin(b))
         if s is None:
             continue
+        bench_all.append({"symbol": b, "score": s})   # R39：全部候補的分數（不套換手濾網），bench_maintain 擠名額時比這個
         mb = mkt.get(b) or {}
         # R29d 換入門檻：候補須在 SMA50 與 EMA200 之上（與 R30 同濾網），在線下的名字不進換手比較
         if not (mb.get("sma50") and mb.get("last") and mb["last"] > mb["sma50"] and (not mb.get("ema200") or mb["last"] > mb["ema200"])):
@@ -990,6 +993,7 @@ def build_state(*, sync_alerts=False):
         hurdle = R29D_GAP * (2 if b in exits_60d else 1)
         bench_scores.append((s, b, hurdle, up_, down_))
     rotation = {"asof": today.isoformat(), "weakest": None, "top_bench": None, "gap": None, "streak": rot.get("streak", 0), "last_swap": rot.get("last_swap"), "due": False}
+    rotation["bench_all"] = sorted(bench_all, key=lambda x: -x["score"])
     if held_scores and bench_scores:
         w_s, w_sym = min(held_scores)
         b_s, b_sym, hurdle, b_up, b_dn = max(bench_scores)
@@ -1139,7 +1143,7 @@ def build_state(*, sync_alerts=False):
              "parked_cash_equiv": parked, "cash_equivalents": sorted(cash_eq),
              "n_positions": n, "max_positions": max_pos, "positions": rows, "gaps": gaps,
              "weakest_two": weakest_two, "add_candidates": add_candidates, "washout_candidates": washout_candidates,
-             "rotation": rotation, "sector_gate": sector_gate,
+             "rotation": rotation, "pool": pool_info, "sector_gate": sector_gate,
              "sleeve": {"weight_pct": round(sleeve_w, 2), "since": sleeve_since, "acct_peak_since": acct_peak,
                         "acct_dd_pct": round(acct_dd, 1) if acct_dd is not None else None, "actions": sleeve_actions,
                         "sell_half_since": ss.get("sell_half_date")}}
@@ -1251,6 +1255,14 @@ def render_table(state):
         lines += ["", f"**R29d 輪動：** 最弱在倉 {rt['weakest']['symbol']}（{rt['weakest']['score']}）vs 候補最強 {rt['top_bench']['symbol']}（{rt['top_bench']['score']}，rev {rt['top_bench']['rev']}）差 {rt['gap']}（門檻 {rt['top_bench']['hurdle']:g}）｜連續 {rt['streak']}/10 日｜上次換手 {rt.get('last_swap') or '—'}"
                   + ("｜**到期**" if rt.get("due") else "")
                   + "；候補排名 " + "、".join(f"{x['symbol']} {x['score']}" for x in rt.get("bench_ranked", []))]
+    pl = state.get("pool") or {}
+    if pl.get("cap"):
+        mt = pl.get("maintain") or {}
+        acts = (mt.get("actions") or []) if mt.get("asof") == state.get("asof") else []
+        warns = mt.get("warnings") or []
+        lines += ["", f"**候補池（R39）：** L1 {pl['L1']}/{pl['cap'].get('L1', '—')}｜L2 {pl['L2']}/{pl['cap'].get('L2', '—')}｜寄存 {pl['parked']}"
+                  + ("｜今日自動淘汰：" + "；".join(f"{a['ticker']}（{a['reason']}）" for a in acts) if acts else "")
+                  + ("｜快淘汰：" + "、".join(f"{w['ticker']} {w.get('rev') or ''}（連 {max(w.get('e1', 0), w.get('e2', 0))}/{mt.get('strikes_needed', 5)} 天）" for w in warns) if warns else "")]
     if state.get("add_candidates"):
         lines += ["", "**R30 加碼候選（買強）：** " + "；".join(
             f"{c['symbol']}[{c.get('strength','')}斜率{c.get('ema50_slope5_pct') if c.get('ema50_slope5_pct') is not None else '—'}%{'·擠壓' if c.get('bb_squeeze') else ''}{'·SMA20 下不接刀' if c.get('below_sma20') else ''}] +{c['unrealized_pct']:.0f}% rev {c['rev_up_30d']:g}↑:{c['rev_down_30d']:g}↓ 現 {c['last']} / SMA20 {c['sma20']} / 20日高 {c['high20']}，額度 ${c['room_usd']:,.0f}" for c in state["add_candidates"])]
