@@ -619,6 +619,25 @@ def build_state(*, sync_alerts=False):
     fund = fund.get("tickers", fund)
     bench_cfg = _load_json(ROOT / "research" / "bench.json", {})
     bench = [s for s in (bench_cfg.get("L1", []) + bench_cfg.get("L2", [])) if s not in held]
+    # R39 候補池上限（2026-12-06 用戶「維護池子大小、避免注意力分散」）：超上限、L2 與左側名單重複、
+    # 寄存（parked：不佔池、只掛一支觀察警報）的警報失效 → 缺口。不靠人記得清。
+    pool_cap = bench_cfg.get("pool_cap") or {}
+    for layer in ("L1", "L2"):
+        n_layer, cap_layer = len(bench_cfg.get(layer, [])), pool_cap.get(layer)
+        if cap_layer and n_layer > cap_layer:
+            gaps.append(f"R39 候補池 {layer} {n_layer} 檔 > 上限 {cap_layer} → 淘汰綜合分最低者（bench.json；淘汰條件見 plan.md 候補表）")
+    ls_members = set(_load_json(ROOT / "research" / "leftside-list.json", {}).get("members") or {})
+    dup_ls = sorted(s for s in bench_cfg.get("L2", []) if s in ls_members)
+    if pool_cap and dup_ls:
+        gaps.append(f"R39 候補池 L2 與左側名單重複 {dup_ls} → 自 bench.json L2 移除（左側名單已接管）")
+    live_alert_ids = {a.get("id") for a in alerts.get("alerts", [])
+                      if a.get("status") not in ("triggered", "disabled")
+                      and (not a.get("expires") or a["expires"] >= today.isoformat())}
+    for sym, aid in (bench_cfg.get("parked") or {}).items():
+        if sym in held:
+            gaps.append(f"R39 寄存 {sym} 已在持倉 → 自 bench.json parked 移除")
+        elif aid not in live_alert_ids:
+            gaps.append(f"R39 寄存 {sym} 的警報 {aid} 已失效 → 自 bench.json parked 移除（要留就重掛警報）")
     mkt = market_frame(held + bench)
     spy_ret90 = (mkt.get("SPY") or {}).get("ret90")
     add_candidates, sleeve_actions, washout_candidates = [], [], []
