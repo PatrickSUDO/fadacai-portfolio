@@ -24,6 +24,10 @@ poll 把回答寫成 answered。連按只認第一次（旗標與一般事項皆
           poll 在美東 15:00–15:38 的交易日自動送（乾跑有單才送，沒單每 10 分鐘再看一次，一天最多一則）；
           手動 `notice --force` 隨時送。
 
+2026-12-03 擴充（用戶「用3」＝台股降權送單由他按確認、機器在台股開盤前送）：fadacai-tw 的 ops-daily 發提案按鈕（callback `tw:<提案 id>:<ok|no>`），
+  poll 只把回答寫進 ../fadacai-tw/runs/ops/tg_confirmations.jsonl（同一提案只認第一次），訊息改成結果；送不送由 fadacai-tw 的 ops-exec 決定。
+  本工具不下任何台股單。細節 fadacai-tw/docs/ops-plan.md「降權送單」。
+
 launchd `com.fadacai.tg-decisions` 每 60 秒跑一次 poll（Mac mini 不睡，等於常駐監聽）。
 硬規則：
   - 一個 bot 同時只能有一個 getUpdates 消費者（第二個會收到 409 Conflict）：手動跑 poll 前先 launchctl bootout。
@@ -57,6 +61,7 @@ DEFAULT_FLAGS = ROOT / "research" / "position-flags.json"
 DEFAULT_STATE_DIR = ROOT / "briefing-out" / "cache"
 DEFAULT_LOG = ROOT / "research" / "tg-decisions.jsonl"
 DEFAULT_DECISIONS = ROOT / "research" / "decisions.json"   # 旗標以外的待決事項（tools/decision_ledger.py）
+DEFAULT_TW_CONFIRM = ROOT.parent / "fadacai-tw" / "runs" / "ops" / "tg_confirmations.jsonl"   # 台股送單提案的回答（fadacai-tw ops.execute 讀）
 ET = ZoneInfo("America/New_York")
 CB_MAX_BYTES = 64
 POLL_TIMEOUT = 50
@@ -144,7 +149,7 @@ def action_zh(action: str) -> str:
 
 
 STATUS_MARKS = ("\n\n✅ 已裁決", "\n\n✅ 已選", "\n\n⏭ 已 defer", "\n\n⛔ ", "\n\n⚠️ 寫入失敗",
-                "\n\n⏸ ", "\n\n✅ 已恢復")
+                "\n\n⏸ ", "\n\n✅ 已恢復", "\n\n✅ 已確認", "\n\n✖️ 不送")
 
 
 def base_text(text: str) -> str:
@@ -177,7 +182,7 @@ def parse_cb(full: str) -> tuple[str, str, str]:
     if ":" not in full:
         return "", "", ""
     kind, rest = full.split(":", 1)       # 另有 'dc:<decision_id>:<option key>'（一般待決事項）、'ax:<美東日期>:<skip|run>'（自動執行開關）
-    if kind not in ("rf", "df", "dc", "ax") or ":" not in rest:
+    if kind not in ("rf", "df", "dc", "ax", "tw") or ":" not in rest:   # 'tw:<提案 id>:<ok|no>'（台股降權送單提案的確認）
         return "", "", ""
     flag_id, arg = rest.rsplit(":", 1)
     return kind, flag_id, arg
@@ -503,6 +508,41 @@ def handle_auto_exec(cq_id: str, chat_id: str, mid, day: str, arg: str, orig: st
     tg.edit(chat_id, mid, f"{orig}\n\n{line}", keep_keyboard=keep)
 
 
+def handle_tw_confirm(cq_id: str, chat_id: str, mid, pid: str, arg: str, orig: str, a, tg: "TG") -> None:
+    """台股送單提案（fadacai-tw ops.execute，2026-12-03 用戶「用3」＝他按確認、機器在台股開盤前送單）。
+
+    這裡只把回答記進 fadacai-tw/runs/ops/tg_confirmations.jsonl，不下任何單；送不送、怎麼送由 fadacai-tw 的 ops-exec 決定。
+    同一提案只認第一次回答。"""
+    path = Path(a.tw_confirm)
+    if arg not in ("ok", "no") or not re.fullmatch(r"dr[0-9a-f]{6,16}", pid):
+        tg.answer(cq_id, "看不懂這顆按鈕，忽略")
+        return
+    prior = None
+    if path.exists():
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            if rec.get("id") == pid:
+                prior = rec
+                break
+    if prior is None:
+        if not path.parent.exists():
+            tg.answer(cq_id, "找不到台股專案的 runs/ops，沒有記錄")
+            append_log(a.log, {"event": "error", "data": f"tw:{pid}:{arg}", "error": f"missing {path.parent}"})
+            return
+        rec = {"id": pid, "answer": arg, "at": datetime.now().astimezone().isoformat(timespec="seconds"), "from": chat_id}
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_log(a.log, {"event": "tw_confirm", **rec})
+    else:
+        rec = prior
+    line = "✅ 已確認：台股開盤前送單，之後會回報" if rec["answer"] == "ok" else "✖️ 不送：這次提案作廢"
+    tg.answer(cq_id, ("已確認" if rec["answer"] == "ok" else "不送") + ("" if prior is None else "（先前已回答）"))
+    tg.edit(chat_id, mid, f"{orig}\n\n{line}")
+
+
 def handle_callback(cq: dict, chat_id: str, a, tg: TG) -> None:
     cq_id = cq.get("id", "")
     msg = cq.get("message") or {}
@@ -530,6 +570,10 @@ def handle_callback(cq: dict, chat_id: str, a, tg: TG) -> None:
     if kind == "ax":
         handle_auto_exec(cq_id, chat_id, mid, flag_id, arg,
                          base_text(msg.get("text") or "⏰ 自動執行開關"), a, tg)
+        return
+    if kind == "tw":
+        handle_tw_confirm(cq_id, chat_id, mid, flag_id, arg,
+                          base_text(msg.get("text") or "🔔 台股送單提案"), a, tg)
         return
 
     data = load_json(a.flags, {"flags": []})
@@ -665,6 +709,7 @@ def main() -> int:
     p.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="pending / offset 存放目錄（測試時指到暫存）")
     p.add_argument("--log", default=None, help="決定帳 jsonl（預設 research/tg-decisions.jsonl；--state-dir 非預設時跟著進該目錄）")
     p.add_argument("--decisions", default=str(DEFAULT_DECISIONS), help="一般待決事項檔（decision_ledger；測試用副本）")
+    p.add_argument("--tw-confirm", default=str(DEFAULT_TW_CONFIRM), help="台股送單提案的回答檔（fadacai-tw runs/ops/tg_confirmations.jsonl；測試用副本）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ask = sub.add_parser("ask", help="對到期未裁決的旗標、以及 open 的一般待決事項送決定按鈕")
