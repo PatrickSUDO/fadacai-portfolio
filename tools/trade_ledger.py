@@ -1232,7 +1232,7 @@ def cmd_snapshot_orders(args):
             reg["orders"][oid] = entry
             added += 1
     gone = [o for o, e in reg["orders"].items()
-            if e["last_seen"] < seen and e.get("state") == "ORDER-SUBMITTED"]
+            if e.get("last_seen", "") < seen and e.get("state") == "ORDER-SUBMITTED"]
     for oid in gone:
         reg["orders"][oid]["state"] = "GONE-FILLED-OR-CANCELLED"
     if seen not in reg["snapshots"]:
