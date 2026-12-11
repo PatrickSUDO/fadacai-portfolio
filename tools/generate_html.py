@@ -105,11 +105,11 @@ body {
   line-height: 1.75;
   padding: clamp(16px, 4vw, 40px) clamp(16px, 5vw, 32px);
   max-width: 980px;
-  margin: 0 auto;
+  margin: 0;                       /* 2026-12-08 用戶：靠左，不置中 */
   font-feature-settings: "tnum";   /* tabular numbers for financial data */
 }
-.page { max-width: 760px; margin: 0 auto; }          /* 散文欄寬；表格可溢出到 980 */
-@media (min-width: 1060px) { .page .table-wrap { width: 980px; margin-left: -110px; } }
+.page { max-width: 760px; margin: 0; }          /* 散文欄寬；表格可溢出到 980 */
+@media (min-width: 1060px) { .page .table-wrap { width: 980px; margin-left: 0; } }
 
 /* ── Typography ── */
 h1 {
