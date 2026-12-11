@@ -614,6 +614,8 @@ def build_state(*, sync_alerts=False):
 
     rows, gaps = [], []
     parked = sum(((v.get("last") or 0) * v["qty"]) for s, v in eq.items() if s in cash_eq and v["qty"] > 0)
+    # 零股殘影（2026-12-11 AMAT 案：15 股清倉後 DRIP 留 0.018 股，API 只收整數股賣不掉）→ 不足 1 股且市值 <$50 視同 dust，不報無桶別
+    dust |= {s for s, v in eq.items() if 0 < v["qty"] < 1 and ((v.get("last") or 0) * v["qty"]) < 50}
     held = [s for s, v in eq.items() if v["qty"] > 0 and s not in dust and s not in cash_eq]
     fund = _load_json(FUND, {})
     fund = fund.get("tickers", fund)
@@ -810,7 +812,8 @@ def build_state(*, sync_alerts=False):
         rs90_sec = (mf["ret90"] - sec_ret) * 100 if (mf.get("ret90") is not None and sec_ret is not None) else None
         # ── R36 持倉版基準門檻（機械代理；EV 裁決在 review）──
         bench_swap = None
-        if bucket in ("認列", "信念") and rs90_sec is not None and rs90_sec <= R36_RS_PP \
+        # R14 窗內的新倉與 R38 建倉期不算（2026-12-11：STRL 第 4 天就被報 R36 候選——90 日 RS 是進場前的路徑，不是這筆部位的表現）
+        if bucket in ("認列", "信念") and not r14_locked and not ls_building and rs90_sec is not None and rs90_sec <= R36_RS_PP \
                 and not (up is not None and down is not None and up > down) and mf.get("sma50") and last and last < mf["sma50"]:
             bench_swap = f"90 日對 {sec_etf} {rs90_sec:+.0f}pp、修正 {up if up is not None else '—'}↑:{down if down is not None else '—'}↓、收盤 <SMA50"
             gaps.append(f"{sym}: R36 基準替代候選（{bench_swap}）→ 下次 review 跑 365d EV，EV < {sec_etf} hurdle − 10pp 即賣出換成 {sec_etf}（不是現金）；換成的 ETF 進 roster benchmark_slots 不計 18 檔")
