@@ -62,6 +62,9 @@ def score_row(up, down, n, eps30, dd) -> float:
     return round(40 * breadth + 30 * min(max(eps30, 0.0), 10.0) / 10 + 30 * min(abs(dd), 50.0) / 50, 1)
 
 
+MIN_FUND_COVERAGE = 0.5   # 基本面抓到的比例低於這個 → 視為資料源故障，不覆寫名單（2026-12-17）
+
+
 def _fund(t: str):
     import yfinance as yf
     try:
@@ -70,7 +73,7 @@ def _fund(t: str):
         up = float(rv.loc["+1y", "upLast30days"]); down = float(rv.loc["+1y", "downLast30days"])
         cur = float(et.loc["+1y", "current"]); a30 = float(et.loc["+1y", "30daysAgo"]); a90 = float(et.loc["+1y", "90daysAgo"])
         if not (cur == cur and a30 and a90) or a30 <= 0 or a90 <= 0:   # 負基期的百分比沒意義，跳過
-            return None
+            return {"t": t, "skip": True}                               # 有抓到資料，只是不適用；與抓取失敗（None）分開算
         tm = i.get("targetMeanPrice")
         return {"t": t, "name": i.get("shortName"), "industry": i.get("industry"), "mcap_b": round((i.get("marketCap") or 0) / 1e9, 1),
                 "n": int(i.get("numberOfAnalystOpinions") or 0), "fpe": i.get("forwardPE"), "target": tm,
@@ -104,7 +107,11 @@ def cmd_scan(a) -> int:
                          "above_sma200": bool(last > s.rolling(200).mean().iloc[-1]),
                          "reclaimed_10d_high": bool(last >= float(s.iloc[-11:-1].max()))}
     with ThreadPoolExecutor(max_workers=4) as ex:
-        funds = [f for f in ex.map(_fund, sorted(stage1)) if f]
+        got = [f for f in ex.map(_fund, sorted(stage1)) if f]
+    if len(got) < MIN_FUND_COVERAGE * len(stage1) or not stage1:
+        print(f"左側名單：基本面只抓到 {len(got)}/{len(stage1)} 檔，疑似資料源故障 → 保留 {asof} 的名單，不覆寫", file=sys.stderr)
+        return 1
+    funds = [f for f in got if not f.get("skip")]
     rows = []
     for f in funds:
         if f["n"] < MIN_ANALYSTS or f["mcap_b"] * 1e9 < MIN_MCAP or not f["fpe"] or f["fpe"] <= 0: continue

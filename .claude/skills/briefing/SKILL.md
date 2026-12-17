@@ -134,7 +134,7 @@ Read briefing-out/cache/fundamentals-snapshot.json
 - `status == "skipped"` / mtime > 30h / 缺失 → 標記 `⚠️ Fundamentals cache stale/missing`；Deep tier 強制派 subagent 刷新，Quick/Telegram 標旗但繼續
 
 **EODHD 資料缺口處理（必守）：**
-- `highlights.pe_ratio == 0.0` 或 `peg_ratio == 0.0` → 丟棄該三錨點錨，標 `(anchor unavailable)`，不進 Fair PE 計算
+- `highlights.pe_ratio` 是公認會計原則的落後本益比，**不拿來乘前瞻 EPS**（H15）；一年後基準價只用 `tools/fair_value.py`
 - `avg_surprise_pct` 對低基期股（EPS estimate ≤$0.10）可能失真 → beat 次數可信，avg% 在機率計算中標 `(unreliable-low-base)` 並拉寬區間
 
 **Cache-miss fallback / Deep 強制刷新：**
@@ -147,10 +147,10 @@ Agent(subagent_type="data-collector",
 Deep tier 每次必跑（強制刷新）；Quick/Full 僅在 cache miss 時派。
 
 這份 cache 用於：
-- **Section 8.5（Full/Deep）** 三錨點估值表（A1 pe_ratio / A2 PEG / A3 分析師隱含 PE）
-- **Quick Take 下方「💰 估值快訊」**（一行，最便宜/最貴持倉 vs 公允價）
+- **Section 8.5（Full/Deep）** 一年後基準價表（`tools/fair_value.py`）
+- **Quick Take 下方「💰 估值快訊」**（一行，一年後基準價離現價最遠的持倉）
 - `probability-honesty-checker` **Step 1d**（beat base-rate 首選來源）與 **Step 1h**（quarterly growth → fundamental intact X/Y）
-- **D2 thesis-impact 推理**：`fair_value_before/after` 重算從同一 cache 取三錨點輸入
+- **D2 thesis-impact 推理**：`fair_value_before/after` 重算用 `tools/fair_value.py`
 
 ---
 
@@ -232,7 +232,7 @@ python3 tools/source_credit.py resolve-due   # 來源信用帳 view claim 到期
   python3 tools/thesis_ledger.py reschedule --id <id> --to YYYY-MM-DD --reason "財報未出"
   ```
 - 有結論 → 先做 **D2 三桶股價影響分解**，再呼叫 `resolve` 帶結構化旗標：
-  - **passed**：用財報後新數字重算 D1 三錨點（`pe_ratio × fwd_eps` 各情境） → `fair_value_after`；`price_impact_pct = (after−before)/before`
+  - **passed**：用財報後新共識重跑 `tools/fair_value.py TICKER=現價`，取 `fv_base` → `fair_value_after`；`price_impact_pct = (after−before)/before`
   - **failed**：同上但用惡化輸入（成長減速/砍 guide） → `fair_value_after` 下修
   - **partial**：拆分 thesis 成分 vs 倍數/價格成分 → `impact_decomp = "thesis +X%(基本面)/multiple −Z%(re-rate)=net −W%"`
   ```
@@ -241,7 +241,31 @@ python3 tools/source_credit.py resolve-due   # 來源信用帳 view claim 到期
     --fair-value-before <float> --fair-value-after <float> \
     --price-impact-pct <float> --impact-decomp "thesis +X%/multiple −Z%=net −W%"
   ```
-  `fair_value_before/after` 取自 Step 0.65 fundamentals cache 的三錨點計算；全部選填，有數就帶。
+  `fair_value_before/after` 取自 `tools/fair_value.py` 的 `fv_base`（前後要用同一個方法；舊條目是三錨點算的就不填 before）；全部選填，有數就帶。
+
+**2a. 財報卡（2026-12-17 用戶核准，取代財報後 7 項計分；所有 Tier 每次必跑）**
+```
+python3 tools/earnings_card.py due
+```
+回傳三張清單，空的略過、不輸出：
+
+- `write`（持倉財報 ≤4 天、還沒有卡）→ 用既有 cache 寫一張 `earnings_card.py add`：
+  - `--why` 持有理由一句話；`--kill` **一個**最能推翻它的數字與門檻（優先抄該檔待驗 thesis 的證偽條件，`--thesis-ref` 帶上）。
+  - `--consensus` 下一季營收、毛利率、本財年與下一財年 EPS 共識；有選擇權鏈才填 `--implied-pct`，沒有就不填、不猜。
+  - 三個 `--act-*` **只能寫既有規則的動作**（信念桶 R32 降桶、不加碼、R8／R23／R30 照原條件）。卡片不新增任何下單權限。
+- `judge`（已公布、還沒判定）→ 照這個順序讀，再 `earnings_card.py result`：
+  1. 下一季與全年指引，對**財報前**的共識與公司舊指引。全年上修 3、本季多賺 5，等於剩下幾季下修 2。
+  2. 本季毛利率、現金流、一次性項目。
+  3. 行業數字——記憶體：售價、出貨量、庫存天數；軟體：未來一年待履約金額、續約率（剔除匯率）；小型工業：接單對出貨、取消、收款。
+  4. 法說問答：先核對上一季承諾的事，再抄最不利的一句與出處（`--worst`）。FMP 逐字稿免費層 402，查公開稿；找不到寫「未知」，不猜。
+  5. 最後才看股價。
+  - 判定：關鍵數字破 → `broken`；資料不足或互相矛盾 → `unclear`；數字好但下一財年 EPS 上修幅度小於股價漲幅 → `priced-in`；數字好且 EPS 上修不小於股價漲幅 → `good`。財報剛出、分析師還沒更新時，先用公司指引相對共識的差距當 EPS 上修的估計，並在 `--note` 註明。
+  - **一個關鍵數字破了就是 `broken`**，其他項目再好都不能抵銷。`broken` 的信念桶當天走 R32 降桶（T6.5 第 4 點既有流程）；其餘照卡片印出的 `action`。
+  - 對應的 thesis 同一次 `resolve`。
+- `day7`（判定滿 7 天）→ `earnings_card.py day7 --price <現價>`，機械比對 EPS 改了多少、股價動了多少；與當天判定相反才寫一行。
+
+輸出（有 `judge` 才有，進 Key Alerts；Telegram 同一行）：
+`📇 {ticker} 財報卡：{關鍵數字} 實際 {數字} → {破了｜看不清｜已反映｜成立} → {action}`
 
 **2b. facts_due 驗收流程（來源信用帳，fact 型主張）**
 
@@ -459,15 +483,7 @@ python3 tools/review_due.py     # exit 2 = 有到期；同時寫 briefing-out/ca
    - **> 20% → 🔴 叢集警示**（進 Key Alerts）：提示 ① 該窗內 Swing Risk 🔴 / 梯級到價的認列桶倉位**提前 harvest**（財報前落袋，不賭 binary）② 暫停對同窗 ticker 新增曝險（現股與選擇權皆是，選擇權本有 ±48h 禁令）——**此即 R18（影子計分中）：每次實際擋下一個想做的加碼，同一次執行 `python3 tools/shadow_signals.py block --ticker XXX --price <當時價> --size <USD> --note "<理由+財報窗>"`**（見 `feedback/earnings-reaction-window.md` C 段）③ 窗內合計曝險與各檔 beat rate 一併列出供判斷
    - 10–20% → 🟡 資訊性標註，不強制動作
 
-7. **財報後 7 項體檢（20 秒 checkbox，2026-08-19 起，源 `research/隨手筆記59-棋局思維-earnings-cycle.md`）**：
-   對**過去 7 日內已發財報**的持倉，各輸出一行機械 scorecard（資料源：8-K/press release + guide；缺項標 `?` 不猜）：
-   ```
-   {ticker} 7-check: Rev✅ EPS✅ RevGuide⬆️ EPSGuide➡️ Margin⬆️ Pricing✅ TAM✅ → 6/7
-   ```
-   七項 = Revenue beat / EPS beat / Rev guide raised / EPS guide raised / Margin expansion / Pricing power / TAM growing-structural。
-   - **≥6/7 → 「體檢過」**：作 thesis resolve 與 R9 預登錄 gate 行動的快速依據
-   - **≤3/7 → 「體檢弱」**：進 Key Alerts、該倉列入下次 review 覆判（不自動賣，仍走根因分類）
-   - Pricing power / TAM 兩項可引用最近一次 call 的既有判讀（附訊號 age）；guide 兩項權重高於本季 beat 兩項（Numbers lag：本季數字是上季 guide 的兌現，會動股價的是還沒發布的數字）
+7. **財報後判定**：看 Step 0.7 第 2a 點的財報卡，這裡只引用結果、不重判。（原「7 項體檢」2026-12-17 停用：加總會讓致命的指引下修被其他項目蓋掉。）
 
 > 詳見 `feedback/earnings-reaction-window.md` 與 `feedback/weak-signal-root-cause.md`
 
@@ -615,11 +631,11 @@ Agent(
 
 **💰 估值快訊（Quick tier 僅一行，cache 算）：**
 ```
-💰 估值：{最被低估標的} vs 公允價 −X%（三錨點中位） | {最被高估標的} vs 公允價 +X% | 今日 thesis 影響：{ticker} {verdict}→ $FV_before→$FV_after（±X%） | 自建分歧最大：{ticker} A4 vs A3 {±X%}
+💰 一年後基準價：{最高者} 比現價 +X% | {最低者} 比現價 ±X%（假設本益比不變） | 今日 thesis 影響：{ticker} {verdict}→ $FV_before→$FV_after（±X%） | 自建分歧最大：{ticker} A4 vs A3 {±X%}
 ```
 規則：
-- 從 Step 0.65 fundamentals cache 算三錨點 Fair PE（A1 PE / A2 PEG×growth / A3 PT÷FwdEPS），各持倉公允價 = 中位錨 × analyst fwdEPS
-- 最被低估 = min(現價/公允價)；最被高估 = max(現價/公允價)；≥3% 持倉優先
+- `python3 tools/fair_value.py T1=現價 T2=現價 …`（≥3% 持倉一次帶入，**不手算**）；N/A 的跳過
+- 基準價假設一年後市場願付的前瞻本益比不變，所以這一行只說「獲利預估隱含多少」，**不是便宜或昂貴的判斷**，不得單獨當加減碼理由
 - 今日 thesis 影響：從 Step 0.7 resolve 結果取，無 resolve 或 cache missing 則省略
 - **自建分歧**：從 `self_valuation.own_target_price` vs A3 `wall_street_target` 計算 `A4vsA3 = (own_target − A3_target)/A3_target`；取 ≥3% 持倉中絕對分歧最大者；`confidence==unavailable` 的 ticker 跳過；整段在所有 ≥3% ticker 都是 unavailable 時省略
 
@@ -650,7 +666,7 @@ python3 tools/thesis_ledger.py add --ticker <T> --slug <slug> \
 
 ## Phase 2: Full（`/briefing full` 或 `/briefing deep` 時執行）
 
-### 8.5 個股估值（三錨點公允價）
+### 8.5 個股估值（一年後基準價）
 
 **資料來源：** Step 0.65 fundamentals-snapshot.json（cache-first；Deep tier 強制已刷新）
 
@@ -658,56 +674,40 @@ python3 tools/thesis_ledger.py add --ticker <T> --slug <slug> \
 - Full tier：≥3% 持倉全部（純股票持倉；選擇權部位只列 underlying 若持有現股）
 - Deep tier：全持倉（含 <3% 小倉）+ 每檔加 DCF 交叉檢核行
 
-**三錨點 Fair PE 計算規則（每檔必守）：**
-
-| 錨點 | 來源欄位 | 規則 |
-|------|---------|------|
-| A1（市場隱含）| `highlights.pe_ratio` | `== null / 0.0` → 丟棄，標 `(N/A)` |
-| A2（成長合理）| `highlights.peg_ratio × (quarterly_revenue_growth_yoy × 4 或 fwdEPS_growth%)`；AI 龍頭（NVDA/AVGO/CRWD/AMD）目標 PEG 1.5，其餘 1.0 | `== null / 0.0` → 丟棄 |
-| A3（分析師隱含）| `highlights.wall_street_target ÷ fwdEPS`。**fwdEPS 來源優先序：** ① `snapshot.forward_estimates.curr_fy.eps_avg`（EODHD 真實賣方共識，當前 FY）→ ② `forward_estimates.next_fy.eps_avg`（次年 FY）→ ③ 保底 `eps_ttm × (1 + growth%)` 近似。cache 已在 `self_valuation.a3_fwdeps_source` 標來源（`consensus_curr_fy`/`consensus_next_fy`/`approx`），直接讀勿重推 | 任一缺 → 丟棄 |
-
-情境指派規則（可重複）：
-- **基準 Fair PE** = median(有效錨點)
-- **樂觀 Fair PE** = max(有效錨點) × 1.25，**上限：current_PE × 1.25**（不得無限擴張）
-- **悲觀 Fair PE** = min(有效錨點) × 0.70，**下限：current_PE × 0.70**
-- 僅 1 個有效錨 → 用該錨 ×1.10 / ×0.90，並在備註標 `⚠️ 單錨低信心`
-
-情境 FwdEPS：
-- 基準 = analyst 共識 fwdEPS（`forward_estimates.curr_fy.eps_avg`；缺則 next_fy；再缺才用 `eps_ttm×(1+growth)` 近似）
-- 樂觀 = 基準 × (1 + min(avg_surprise_pct, 15%))；avg_surprise_unreliable=true → 直接用 +5%
-- 悲觀 = 基準 × (1 − 5%) [beat_pct≥75%] 否則 × (1 − 10%)
+**算法（2026-12-17 用戶核准，取代三錨點中位數；H15）：一律由工具算，不手算**
+```
+python3 tools/fair_value.py MU=現價 CRWD=現價 …
+```
+- 基準 = 今天的前瞻本益比 × 一年後的前瞻 EPS（同一口徑的賣方共識）；樂觀本益比 ×1.25、悲觀 ×0.70，EPS 情境由工具依歷史超出幅度調整。
+- 三錨點停用的原因：公認會計原則的落後本益比乘上非公認會計原則的前瞻 EPS，同一段成長算兩次，基準價普遍高估五成以上。
+- `N/A`（下一財年 EPS ≤ 0 或缺共識）→ 不硬套，寫「本益比法不適用」。`confidence=low` → 備註照抄 `flags`。
+- 工具輸出是起點：一年後市場願付的倍數會不會變，由機率檢查代理或個股分析判斷。
 - **EPS 修正動能（P3 訊號）**：`forward_estimates.{curr_fy,next_fy}` 另帶 `eps_revision_30d_pct` 與 `revisions_up_30d / down_30d`——共識 30 日內上修（up≫down 或 pct>0）= guidance 偏正領先訊號，可在備註或 P3 訊號推導引用（非估值輸入）
 - **修正曲線（Fundamentals Data Feed，2026-07-28 起）**：每期另帶 `eps_revision_7d_pct / revisions_up_7d / revisions_down_7d / eps_revision_60d_pct / eps_revision_90d_pct` — 90d→60d→30d→7d 斜率遞減 = 上修波退潮中（Step 0.55 revision_delta 的 vendor 法直接吃這組）
 - **季度趨勢（Fundamentals Data Feed）**：`snapshot.quarterly_trends[]`（最近 6 季 `revenue_yoy_pct / gm_pct / inventory_days / inventory_days_qoq`）— 缺貨 thesis 證偽指標（ON/DIOD/MCHP/MU 的 GM QoQ 與庫存天數方向），thesis 驗收與 第 9.5 節 可直接引用
 
 **Full tier 輸出表（每持倉一行）：**
 ```
-| 標的 | 現價 | A1 PE | A2 PEG錨 | A3 PT錨 | Fair PE(基/牛/熊) | FwdEPS | 公允價(基/牛/熊) | A4自建目標 | A4vsA3分歧% | 現價/公允基% | 備註 |
-|------|------|-------|---------|---------|-----------------|--------|----------------|----------|------------|------------|------|
-| MU | $XXX | 40.8 | 35.2 | 44.1 | 40.8/55.1/28.6 | $9.2 | $375/507/263 | $987 ⚠️低信心 | +33% | −8% | beat 8/8 |
-| CRWD | $XXX | N/A | 62.1 | 71.3 | 66.7/89.1/46.7 | $3.8 | $253/339/177 | (self-val N/A) | — | +5% | A1 anchor N/A |
+| 標的 | 現價 | 前瞻本益比 | 一年後前瞻 EPS | 一年後 樂觀/基準/悲觀 | 基準對現價 | A4自建目標 | A4vsA3分歧% | 備註 |
+|------|------|-----------|---------------|----------------------|-----------|------------|------------|------|
 ```
 
 欄位說明：
-- **現價/公允基%** = (現價 − 基準公允價) / 基準公允價；負 = 被低估；正 = 被高估
-- 若 abs > 30% → 在備註標 `⚠️ 大幅偏離`；若 abs > 50% → 標 `⚠️⚠️ 異常大偏離，錨點可能失效`
+- **基準對現價** = 工具的 `base_vs_spot_pct`。低於該檔對應的基準 hurdle（`research/benchmark-hurdles.json`）只代表「倍數不變時贏不了 ETF」，不是賣出訊號
 - **A4自建目標**：從 `self_valuation.own_target_price`（cache 已算，**不重算**）；`confidence=="unavailable"` → 標 `(self-val N/A)`；`confidence=="low"` → 標 `⚠️低信心`
-- **A4vsA3分歧%** = `(A4目標 − A3 wall_street_target) / A3 wall_street_target`；A4 不進 median(A1,A2,A3)，不進 EV（與 DCF 同為 sanity/divergence flag）
+- **A4vsA3分歧%** = `(A4目標 − 分析師目標價) / 分析師目標價`；A4 不進基準價，不進 EV（與 DCF 同為 sanity/divergence flag）
 - A4vsA3 > +20% → 我較 Street 樂觀：檢查是否有 Street 未定價的成長 driver；A4vsA3 < −20% → 我較 Street 保守：Street 可能過度樂觀，留意下修風險
 
 **DCF 交叉檢核（Deep tier 每檔追加一行）：**
 ```python
 mcp__fmp-mcp__getDCFValuation(ticker)
 ```
-- 有值 → 追加：`  DCF 交叉: $XXX (vs 基準公允 $XXX, 差 ±X%)　[⚠️ 乖離>30% → 錨點存疑]`
+- 有值 → 追加：`  DCF 交叉: $XXX (vs 基準公允 $XXX, 差 ±X%)　[⚠️ 乖離>30% → 假設存疑]`
 - 402 / empty / 免費版限制 → 標 `DCF 不可用 (FMP free tier)` 靜默略過
 - DCF 結果**僅為 sanity flag，不進 EV 計算**
 
 **資料缺口標準處理（不得猜測）：**
-- pe_ratio = 0.0 → `A1: N/A` （CRWD 已知缺口）
-- peg_ratio = 0.0 → `A2: N/A`（CRDO 已知缺口）
-- wall_street_target 缺 → `A3: N/A`
-- fwdEPS 三來源（consensus curr_fy / next_fy / approx）皆缺 → 整欄標 `(fwdEPS unavailable)`，不輸出公允價
+- `fair_value.py` 回 N/A → 整欄標 `(本益比法不適用：原因)`，不輸出基準價
 
 ### 9. Sentiment Analysis
 使用 Agent 子代理（subagent_type: "data-collector"）取 top 5 持倉的情緒數據：
@@ -965,15 +965,15 @@ Agent(subagent_type="data-collector"):
 
 資料：fundamentals-snapshot.json + Step 0.7 resolve 結果
 
-計算邏輯（同 Section 8.5 三錨點精簡版）：
-1. 對所有 ≥3% 持倉，算各自 `現價/基準公允價` 比值（基準公允 = median錨 × fwdEPS）
-2. 最被低估 = ratio 最低者（ratio < 0.90 才顯示，否則「無明顯低估」）
-3. 最被高估 = ratio 最高者（ratio > 1.10 才顯示）
+計算邏輯（同 Section 8.5）：
+1. ≥3% 持倉跑一次 `python3 tools/fair_value.py T=現價 …`，取 `base_vs_spot_pct`
+2. 最高者（> +25% 才顯示）
+3. 最低者（< 0% 才顯示：倍數不變時一年後低於現價）
 4. 今日 thesis 影響 = Step 0.7 resolve 結果（若有）
 
 **省略整段的條件（全部滿足則 T8a/T8b 不輸出此段）：**
 - fundamentals cache status ≠ "ok"，OR
-- 無任何持倉的 `|現價/公允基 − 1|` > 10%，AND
+- 沒有持倉符合上面第 2、3 點的顯示條件，AND
 - 今日 Step 0.7 無 resolve（無新 verdict）
 
 → signal-only：無訊號不推送（比照現有「無 alert 則略過整個 section」慣例）
@@ -1028,7 +1028,7 @@ Agent(subagent_type="data-collector"):
 
 **觀察型警報（`briefing-out/cache/alerts-fired.jsonl` 當日條目，mode=briefing_only）**：每條在此段給結論，不轉述 note——讀 `fundamentals-snapshot.json forward_estimates` 的 30 日 revisions up/down（缺則先 `fetch_fundamentals.py --ticker`）與財報窗，寫成「{SYM} 觸 {線}：revision {u}↑:{d}↓、N={n} → 深洗盤候選 ✓ / de-rating ✗；名額 {有/無}」一行；候選 ✓ 且有名額才進 🎯 待辦。**未持有個股的觀察警報已併入 `reentry_gate.py`（2026-11-13 用戶「所有要跑 stock analysis 的警報都自動」，FSLY 案：`FSLY-ev-entry` 響了 16 次、每天寫一句「要先跑個股分析」就停住）**：這類名字的到價、修正方向、預期報酬對新倉門檻一律讀 `python3 tools/reentry_gate.py status` 的該檔那一行（標「觀察線」的就是），照實轉成一句白話——`needs-ev` = 今晚自動跑分析；`ev-fail` = 不過門檻、跌到多少才過；`ready` = 今晚送決定卡。**不要寫「需先跑 /stock-analysis」，不要自己判過不過門檻，也不要把它列進 🎯 待辦**（決定卡才是待辦）；警報 note 裡工具沒驗的前置條件（例：某合作金額是否揭露）有新資料才補一句。持有中的名字與指數警報（收租觸發、VIX）不在此列，照原規則。
 
-**先讀 `briefing-out/cache/auto-exec-plan.json`**（`tools/auto_exec.py`，runner 預跑；手動 briefing 時 `uv run --directory tools python3 tools/auto_exec.py`）。**機械單（R23 線、用戶裁決收盤線、選擇權管理線、R24 SGOV、R8 缺口）只准執行該檔 `plan` 列出的項目**，觸發判定一律以前一收盤（工具已算），模型不得自行判定「有沒有到線」；`skipped` 列出被 R14/財報窗/跨日反轉擋下者，原樣進 Key Alerts。執行時點已改為盤中收盤前 15:45 ET 與收盤後 16:20 ET 兩次 pass（`tools/evening_pass.sh`），結果寫在 plan JSON 的 `executed`。早上讀到 `executed` 內 `status=placed` 的項目只寫 `✅ 已自動執行（單號）`，不再處理；`status=error` 與 `CLOSE_SPREAD` 才由 briefing 補處理，補完 `register-order --rule <plan.rule>`。新倉/加碼類不在 plan 內，仍走下面五條件。
+**先讀 `briefing-out/cache/auto-exec-plan.json`**（`tools/auto_exec.py`，runner 預跑；手動 briefing 時 `uv run --directory tools python3 tools/auto_exec.py`）。**機械單（R23 線、用戶裁決收盤線、選擇權管理線、R24 SGOV、R8 缺口）只准執行該檔 `plan` 列出的項目**，觸發判定一律以前一收盤（工具已算），模型不得自行判定「有沒有到線」；`skipped` 列出被 R14/財報窗/跨日反轉擋下者，原樣進 Key Alerts。執行時點已改為收盤前約 20 分鐘與收盤後約 15 分鐘兩次 pass（`tools/evening_pass.sh`；半天交易日跟著提前），結果寫在 plan JSON 的 `executed`。防守賣單送出不等於賣掉：成交才撤收盤線，沒成交會自動再掛。早上讀到 `executed` 內 `status=placed` 的項目只寫 `✅ 已自動執行（單號）`，不再處理；`status=error` 與 `CLOSE_SPREAD` 才由 briefing 補處理，補完 `register-order --rule <plan.rule>`。新倉/加碼類不在 plan 內，仍走下面五條件。
 
 **撿回起手倉（每次必跑，不論今日待辦有沒有提到；2026-11-13）**：照 Step 0.75「撿回名單」第 1–4 點——`reentry_gate.py apply` → `reentry_gate.py watch` → `get_watchlist_quote` → `reentry_gate.py live --prices …` → `orders` 照單下、`skipped` 照實寫。`watch` 印出空白 = 今天沒有 EV 備妥的候選，寫一行「撿回名單：無可判定候選」即可。
 
@@ -1037,7 +1037,7 @@ T6 產生的**今日待辦**（明日待辦不適用，只是預告）逐條檢�
 1. **類別**屬於三類之一：機械式清理/停損（死單重新定價或撤單、R23 峰值回撤線觸發減碼、既定價格規則觸發的減碼）／現金停泊（R24 SGOV GTC 買單）／**R30 買強加碼（`auto-exec-plan.json` 內 `R30-add` 項，guard 已驗六條件，回檔 SMA20 GTC ≤$3k）**／R25 sleeve 動作（`R25-sleeve`）／**撿回起手倉（`reentry_gate.py live` 輸出的 `orders`，見 Step 0.75「撿回名單」；判定全在工具，模型只照單下）**／新倉或加碼（thesis 已確認、plan.md 候補表或 roster.json 已寫明目標股數與價位）
 2. **觸發條件是量化且已達成的**——T6 本身已要求「有明確觸發條件且已接近或已達」；若條件仍是質性判斷（例如「走強確認後再議」而無具體價位/日期），視為未達成，維持列 🎯 待辦不下單。**時序（C5，2026-09-14）**：防守單（減碼/停損/平倉）一律以**前一收盤**判定（R17；auto_exec 已算，模型不看盤中價）；買方走強分支可用盤中價執行，但**限價須 ≥ 觸發價**——盤中低於觸發價 = 走強未確認，不下單
 3. **金額上限只管「新增曝險」**（2026-09-14 用戶指定：減少人工裁決）——新倉/加碼類單筆估計金額 ≤ $3,000，超過 → 改列 🎯 待辦；**機械式減碼/停損/平倉（R8 梯級、R23 線、用戶已裁決的收盤線如 MYRG $274、旗標 forced、選擇權 debit −50% 停損/結構失效線）與 SGOV 停泊不設金額上限**——它們是在降風險或零風險，卡金額只會製造「等用戶回覆」的空窗（9/14 MYRG 14 股 $3.8k 案）
-4. **未被任何硬線/守門攔下**：`position_guard.py` exit 2 缺口清單中的項目、會讓單一持倉 >10%、財報 ±48h 禁令、R14 30 天鎖、檔數上限（>18）、R8+R23 合計賣穿 30% runner（C2）、**R28a 買方鎖**（`auto-exec-plan.json` `buy_locked` 內的名字：R23 armed 且自峰 ≤ −15%，或 R23 減碼後 30 天內——線在說賣的時候不能同時在買，CRDO 6/26–7/15 案）——命中任一律不自動下單，維持列 🎯 待辦並註明被什麼擋。**R35 新倉門檻（2026-10-20）**：任何新名字（L1/發現層/用戶）自動執行或建議開倉前，先 `python3 tools/bench_hurdle.py TICKER --ev <365d EV%>`，FAIL → 不下單、列 🎯「EV X% < 需要 Y%，不買，停泊 VOO」並 `shadow_signals.py record --kind cf-r35-fail --correct-if under`；既有領導者加碼（R30）不適用。**R34 發現層（2026-10-20，display-only）**：讀 `briefing-out/cache/discovery.json`，`shown` 非空時 Key Alerts 一行「🔭 發現層新鮮訊號：TICKER(板塊, RS63 +Xpp)…」，每檔一句該行業 TAM 是否擴張；有興趣者進 `bench.json` L2（不直接買）。精確率 ~28%：這是撒網名單，不是買進建議；進場走 R34 sizing（starter 1%、+20 日仍過濾網且修正 up>down 才補、RS63 轉負砍）。**R32 信念桶退場（2026-10-20）**：guard 缺口出現「R32 信念桶退場條件命中」→ 同日屬機械清理：`roster.json` 該名字移到認列、`trade_ledger.py flag --slug r32-demoted --deadline ≤15 交易日`、重跑 guard 讓 R8/R23 線與警報生效，Telegram 以 `✅ 已自動執行（降桶）` 標註；「無待驗 thesis gate」缺口 → 當次登錄一條可證偽 gate（到期 ≤ 下次財報 +5 日）。**R31 買方板塊閘門（2026-10-19）**：`position-state.json sector_gate[板塊].extended` 為 true（板塊 ETF 高於 SMA50 ≥5%）時，L1 走強分支進場與 R30 走強分支**不自動執行也不建議追**，改掛回檔 GTC 並列 🎯 註明「R31 板塊延伸」；賣方規則不受影響。**現金閘（C6，2026-09-14）**：新倉/加碼買單金額須 ≤ `auto-exec-plan.json` 的 `cash_gate.cash_available`；不足且 SGOV 有停泊 → plan 內已有 `R24-unpark` 賣單，先掛它、買單延一日（T+1）；兩者皆無 → 列 🎯 待辦。不靠 margin 撐
+4. **未被任何硬線/守門攔下**：`position_guard.py` exit 2 缺口清單中的項目、會讓單一持倉 >10%、財報 ±48h 禁令、R14 30 天鎖、檔數上限（>18）、R8+R23 合計賣穿 30% runner（C2）、**R28a 買方鎖**（`auto-exec-plan.json` `buy_locked` 內的名字：R23 armed 且自峰 ≤ −8%，或 R23 減碼後 30 天內——線在說賣的時候不能同時在買，CRDO 6/26–7/15 案）——命中任一律不自動下單，維持列 🎯 待辦並註明被什麼擋。**R35 新倉門檻（2026-10-20）**：任何新名字（L1/發現層/用戶）自動執行或建議開倉前，先 `python3 tools/bench_hurdle.py TICKER --ev <365d EV%>`，FAIL → 不下單、列 🎯「EV X% < 需要 Y%，不買，停泊 VOO」並 `shadow_signals.py record --kind cf-r35-fail --correct-if under`；既有領導者加碼（R30）不適用。**R34 發現層（2026-10-20，display-only）**：讀 `briefing-out/cache/discovery.json`，`shown` 非空時 Key Alerts 一行「🔭 發現層新鮮訊號：TICKER(板塊, RS63 +Xpp)…」，每檔一句該行業 TAM 是否擴張；有興趣者進 `bench.json` L2（不直接買）。精確率 ~28%：這是撒網名單，不是買進建議；進場走 R34 sizing（starter 1%、+20 日仍過濾網且修正 up>down 才補、RS63 轉負砍）。**R32 信念桶退場（2026-10-20）**：guard 缺口出現「R32 信念桶退場條件命中」→ 同日屬機械清理：`roster.json` 該名字移到認列、`trade_ledger.py flag --slug r32-demoted --deadline ≤15 交易日`、重跑 guard 讓 R8/R23 線與警報生效，Telegram 以 `✅ 已自動執行（降桶）` 標註；「無待驗 thesis gate」缺口 → 當次登錄一條可證偽 gate（到期 ≤ 下次財報 +5 日）。**R31 買方板塊閘門（2026-10-19）**：`position-state.json sector_gate[板塊].extended` 為 true（板塊 ETF 高於 SMA50 ≥5%）時，L1 走強分支進場與 R30 走強分支**不自動執行也不建議追**，改掛回檔 GTC 並列 🎯 註明「R31 板塊延伸」；賣方規則不受影響。**現金閘（C6，2026-09-14）**：新倉/加碼買單金額須 ≤ `auto-exec-plan.json` 的 `cash_gate.cash_available`；不足且 SGOV 有停泊 → plan 內已有 `R24-unpark` 賣單，先掛它、買單延一日（T+1）；兩者皆無 → 列 🎯 待辦。不靠 margin 撐
 5. **無 T5.5 跨日反轉旗標**：同一 ticker/決定若被 T5.5 標記 `⚠️ 跨日反轉未見新數據` → 不論前四條是否過關，一律不自動下單
 
 五條全過 → 用 `mcp__firstrade-server__place_stock_order` 直接下單（股票單，含 GTC）。**選擇權：平倉可自動、開倉不自動**（2026-09-14）——既有選擇權部位觸及開倉時寫死的管理線（50–75% 最大利潤、debit −50% 停損、結構失效收盤線）→ 用 `preview_option_spread`/`place_option_spread`（或單腿 `*_to_close`）day 單直接平，ET 7–16 內執行；選擇權**開倉**與三腿以上/GTC 複式單仍走 `tools/tg_send.py` 或互動 session。
@@ -1072,7 +1072,7 @@ T6 產生的**今日待辦**（明日待辦不適用，只是預告）逐條檢�
 
 > **三層分工（2026-09-02 用戶指定）：** `full.md` 是**最詳細的版本**（Email 與網頁直接用它）；`telegram.txt` 是它的**摘要層**（每區 1-2 句 + 動作）。**兩者文字不得相同**——Telegram 只保留結論與動作，full.md 保留完整推理、表格、全部數據點。Email 不再附 Telegram 文字（`send_briefing.py` 已改）。
 
-使用 Write tool 寫入。**敘事段落全部走 `feedback/briefing-voice-style.md` 口吻**（section 骨架與數據點照下方模板一項不漏；開場加 2-4 句 big picture 導言、每區內容寫成完整句子帶解讀）。**詳細層必含（Telegram 省略的）**：① 持倉狀態表（直接貼 `research/position-state.json` 渲染的表，含桶/權重/持有天/自峰回撤/R23/在掛賣單/旗標/財報日，與 guard 缺口清單）② 每檔估值三錨點表（現價/公允基準/A1/A2/A3/A4 分歧）③ 先行指標完整儀表（各 block 數字，非一行摘要）④ 旗標/thesis 到期/警報的完整清單與 deadline ⑤ 來源訊號逐則（含 raw_quote）⑥ 有 Codex 時的並排比較。markdown 表格在本檔允許且鼓勵。格式：
+使用 Write tool 寫入。**敘事段落全部走 `feedback/briefing-voice-style.md` 口吻**（section 骨架與數據點照下方模板一項不漏；開場加 2-4 句 big picture 導言、每區內容寫成完整句子帶解讀）。**詳細層必含（Telegram 省略的）**：① 持倉狀態表（直接貼 `research/position-state.json` 渲染的表，含桶/權重/持有天/自峰回撤/R23/在掛賣單/旗標/財報日，與 guard 缺口清單）② 每檔一年後基準價表（`tools/fair_value.py` 輸出＋A4 分歧）③ 先行指標完整儀表（各 block 數字，非一行摘要）④ 旗標/thesis 到期/警報的完整清單與 deadline ⑤ 來源訊號逐則（含 raw_quote）⑥ 有 Codex 時的並排比較。markdown 表格在本檔允許且鼓勵。格式：
 ```markdown
 # Daily Briefing YYYY-MM-DD（詳細版）
 
@@ -1106,10 +1106,10 @@ T6 產生的**今日待辦**（明日待辦不適用，只是預告）逐條檢�
 （最多 3 則；無符合門檻貼文則省略整段）
 
 ## 💰 估值 & Thesis（signal-only，無訊號則省略整段）
-### 估值偏離
-- 最被低估：{ticker} 現價 $X vs 公允基準 $X（−X%，三錨點中位）；A1 PE={X}/A2 PEG錨={X}/A3 PT錨={X}
-- 最被高估：{ticker} 現價 $X vs 公允基準 $X（+X%）
-（|偏離| < 10% 則省略該行）
+### 一年後基準價
+- 一年後基準價最高：{ticker} 現價 $X → $X（+X%，假設前瞻本益比 {X} 倍不變）
+- 一年後基準價低於現價：{ticker} 現價 $X → $X（−X%）
+（不符合 T2.5 顯示條件則省略該行）
 
 ### 今日 Thesis 驗收影響
 - {ticker}:{slug} → {verdict} | 公允價 $FV_before → $FV_after（±X%） | 影響：{impact_decomp}
@@ -1170,10 +1170,10 @@ T6 產生的**今日待辦**（明日待辦不適用，只是預告）逐條檢�
   （無變化的 ticker 不列出）
 
 💰 估值 & Thesis
-  📉 最低估: {ticker} vs 公允價 −X%（三錨點中位）
-  📈 最高估: {ticker} vs 公允價 +X%
+  📈 一年後基準價: {ticker} +X%（本益比不變）
+  📉 低於現價: {ticker} −X%
   📋 今日 thesis: {ticker} {verdict} 公允價 $FV_before→$FV_after（±X%）
-  （整段省略條件：無 >10% 偏離 且 今日無 thesis resolve）
+  （整段省略條件：無持倉符合顯示條件 且 今日無 thesis resolve）
 
 🔄 Sector Rotation
   💪 leading: {sector}, {sector}

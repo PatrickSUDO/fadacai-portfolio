@@ -65,12 +65,14 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+import exec_gates as eg  # noqa: E402
 
 THESIS = ROOT / "research" / "thesis-ledger.json"
 ALERTS = ROOT / "research" / "price-alerts.json"
 EV_LEDGER = ROOT / "research" / "ev-ledger.jsonl"
 DECISIONS = ROOT / "research" / "decisions.json"
 POS_STATE = ROOT / "research" / "position-state.json"
+REGISTRY = ROOT / "research" / "order-registry.json"
 HURDLES = ROOT / "research" / "benchmark-hurdles.json"
 STATE = ROOT / "research" / "reentry-gate-state.json"
 FUND = ROOT / "briefing-out" / "cache" / "fundamentals-snapshot.json"
@@ -90,7 +92,7 @@ STARTER_PCT_RICH = 0.015                 # priced_in_pct > +150% 的名字
 STARTER_PCT_LEFTSIDE = 0.01              # R38（2026-12-03 用戶）：左側名單（警報 id 結尾 -ls-watch）分三批、每批 1%、單檔上限 3%
 LEFTSIDE_POOL_MAX = 4                    # R38 衝突裁決（2026-12-03）：左側部位同時最多 4 檔（算在 18 檔名額內），滿了不再開第一批
 CASH_BUFFER = 8000.0                     # R24 固定緩衝
-EARNINGS_BLACKOUT_DAYS = 2               # R18 財報 ±48 小時
+EARNINGS_BLACKOUT_DAYS = eg.EARN_WINDOW_DAYS   # R18 財報 ±48 小時（前後都算）
 ASK_EXPIRE_DAYS = 5
 SNOOZE_DEFAULT_DAYS = 14
 MERGER_FORMS = {"425", "DEFM14A", "PREM14A", "SC TO-T", "SC TO-T/A", "SC 14D9", "S-4", "S-4/A", "SC 13E3"}
@@ -238,15 +240,18 @@ def revisions(tk: str, st: dict, today: date, network: bool) -> dict:
     fe = (x.get("snapshot") or {}).get("forward_estimates") or x.get("forward_estimates") or {}
     cur = fe.get("curr_fy") or fe.get("next_fy") or {}
     up, dn, n = cur.get("revisions_up_30d"), cur.get("revisions_down_30d"), cur.get("eps_num_analysts")
-    if cur:
+    ts = eg.fund_fetched_at(f, tk) if "tickers" in f else None
+    if cur and eg.fresh(ts, eg.REENTRY_FUND_MAX_AGE_H * 60):      # 2026-12-17：看這一檔自己的抓取時間，舊資料不能標成今天的
         rv = {"up": int(up or 0), "down": int(dn or 0), "n": int(n or 0), "have": True,
               "priced_in_pct": (x.get("self_valuation") or {}).get("priced_in_pct")}
-        st["rev"] = {**rv, "asof": today.isoformat()}
+        st["rev"] = {**rv, "asof": today.isoformat(), "fetched_at": ts}
         return rv
     # 早上 runner 的 fetch_fundamentals 只抓持倉，會把昨晚 prewarm 補進共用快取的候選蓋掉
     # （2026-11-16 AMD 盤中低 502.22 穿過門檻價 503.68，live 卻回 no-data）→ 用 state 裡昨晚存的那份
-    if st.get("rev"):
-        return {k: v for k, v in st["rev"].items() if k != "asof"}
+    old = st.get("rev")
+    if old and (eg.fresh(old["fetched_at"], eg.REENTRY_FUND_MAX_AGE_H * 60) if old.get("fetched_at")
+                else (today - date.fromisoformat(old["asof"])).days <= 4):
+        return {k: v for k, v in old.items() if k not in ("asof", "fetched_at")}
     return {"up": 0, "down": 0, "n": 0, "have": False, "priced_in_pct": None}
 
 
@@ -272,6 +277,10 @@ def prewarm(tk: str, st: dict, today: date) -> None:
     """收盤後把每檔候選的修正數字、財報日、併購申報都抓好存起來——早上 `live` 用即時價判定時不再連網。"""
     revisions(tk, st, today, True)
     le, ne = earnings_dates(tk, today)
+    if not ne:                          # yfinance 沒有下次日期 → 退回基本面快取的財報日；兩邊都沒有就留空，classify 會擋
+        f = jload(FUND, {})
+        rd = (((((f.get("tickers") or f).get(tk) or {}).get("base_rate") or {}).get("next_earnings") or {}).get("report_date") or "")[:10]
+        ne = rd if rd > today.isoformat() else None
     if le or ne:
         st["last_earnings"], st["next_earnings"] = le, ne
     merger_filing(tk, st, today, True)
@@ -417,7 +426,7 @@ def classify(tk: str, c: dict, close: float | None, *, pos: dict, st: dict, toda
     rv = inputs.get("rev") or revisions(tk, st, today, False)
     row.update(rev_up=rv["up"], rev_down=rv["down"], rev_n=rv["n"], priced_in_pct=rv.get("priced_in_pct"))
     if not rv.get("have", True):
-        return done("no-data", "基本面快取沒有修正數字")
+        return done("no-data", "基本面快取沒有修正數字，或超過 4 天沒更新")
     ok = (rv["down"] <= rv["up"]) if branch == "low" else (rv["up"] > rv["down"])
     if rv["n"] < MIN_ANALYSTS:
         return done("revision-fail", f"分析師只有 {rv['n']} 位（<{MIN_ANALYSTS}），修正不單獨成立" + ev_note)
@@ -441,8 +450,11 @@ def classify(tk: str, c: dict, close: float | None, *, pos: dict, st: dict, toda
         ls_held = sorted(set((jload(ROOT / "research" / "leftside-list.json", {}) or {}).get("positions") or {}) & held_now)
         if len(ls_held) >= LEFTSIDE_POOL_MAX:
             return done("blocked", f"左側部位已有 {len(ls_held)} 檔（上限 {LEFTSIDE_POOL_MAX}：{'、'.join(ls_held)}）" + ev_note)
-    if next_e and 0 <= (date.fromisoformat(next_e) - today).days <= EARNINGS_BLACKOUT_DAYS:
-        return done("blocked", f"財報 {next_e} 在 ±48 小時內" + ev_note)
+    near = eg.earnings_near((last_e, next_e), today, EARNINGS_BLACKOUT_DAYS)
+    if near:                                    # 2026-12-17：公布後 48 小時也擋（原本只看下次財報日）
+        return done("blocked", f"財報 {near} 在 ±48 小時內" + ev_note)
+    if not next_e or next_e < today.isoformat():
+        return done("blocked", "查不到下次財報日，無法確認不在財報窗內 → 不自動買" + ev_note)
     sg = (pos.get("sector_gate") or {}).get(bench if bench in ("SMH", "IGV") else "SPY") or {}
     if branch == "high" and sg.get("extended"):
         return done("blocked", f"走強分支遇 {bench} 高於 50 日線 {sg.get('ext_sma50_pct')}%（R31），只准回檔買" + ev_note)
@@ -785,12 +797,35 @@ def cmd_live(a) -> int:
             skipped.append({"ticker": tk, "state": "ready", "why": f"卡片 {card_done[tk]} 已按「買」並處理過（7 天內不重複自動買）"})
         else:
             ready.append(row)
+    # 2026-12-17：名額整批一起算。原本每檔都拿同一個「已有幾檔」去比 18，兩檔同時過就會變 19 檔；掛著還沒成交的新名字也要佔位
+    held = held_of(pos)
+    roster = jload(ROOT / "research" / "roster.json", {})
+    no_slot = {s for k in ("cash_equivalents", "benchmark_parking", "benchmark_slots", "passive_sleeve", "exiting") for s in roster.get(k) or []}
+    pending = {o.get("symbol") for o in (jload(REGISTRY, {}).get("orders") or {}).values()
+               if o.get("transaction") == "B" and o.get("sec_type") == 1 and eg.is_open(o)}
+    pending |= {tk for tk, st in state.get("tickers", {}).items() if (st.get("auto_order") or {}).get("date", "") >= cut}
+    pending -= held | no_slot | {None}
+    is_ls = lambda tk: str((cands.get(tk) or {}).get("alert_id") or "").endswith("-ls-watch")  # noqa: E731
+    ls_pos = set((jload(ROOT / "research" / "leftside-list.json", {}) or {}).get("positions") or {})
+    max_pos = pos.get("max_positions") or 18
+    slots = max_pos - (pos.get("n_positions") or 0) - len(pending)
+    ls_slots = LEFTSIDE_POOL_MAX - len((ls_pos & held) | {t for t in pending if is_ls(t) or t in ls_pos})
+    levered = (pos.get("embedded_leverage") or {}).get("breach")
     ready.sort(key=lambda r: (0 if r.get("card") else 1, -(r["ev_pct"] - r["required_ev_pct"])))   # 卡片單先
     orders = []
     for row in ready:
         tk, cd = row["ticker"], row.get("card")
         if bought_today + len(orders) >= AUTO_BUYS_PER_DAY:
             skipped.append({"ticker": tk, "state": "ready", "why": f"今天已達自動撿回上限 {AUTO_BUYS_PER_DAY} 檔，明天再判"})
+            continue
+        if levered:
+            skipped.append({"ticker": tk, "state": "ready", "why": "內嵌槓桿超過 1.00（C7），不新增曝險"})
+            continue
+        if slots < 1:
+            skipped.append({"ticker": tk, "state": "ready", "why": f"名額滿：已有 {pos.get('n_positions') or 0} 檔、掛單未成交 {len(pending)} 檔、本批 {len(orders)} 檔，上限 {max_pos}"})
+            continue
+        if is_ls(tk) and ls_slots < 1:
+            skipped.append({"ticker": tk, "state": "ready", "why": f"左側部位（含掛單）已滿 {LEFTSIDE_POOL_MAX} 檔"})
             continue
         s, terms = starter(row, pos), card_terms(cd)
         cap = terms[1] if terms else None
@@ -802,6 +837,8 @@ def cmd_live(a) -> int:
             skipped.append({"ticker": tk, "state": "ready", "why": f"可動用現金 ${max(head, 0):,.0f} 不夠掛起手倉（不自動賣 VOO）"})
             continue
         head -= cost
+        slots -= 1
+        ls_slots -= 1 if is_ls(tk) else 0
         br, watch = ("回檔" if row["branch"] == "low" else "走強"), row.get("kind") == "watch"
         rule = "R35" if watch else "R20"
         head_txt = (f"觀察警報 {row.get('alert_id')}（{'≤' if row['branch'] == 'low' else '≥'} {row['exit']}）到價：即時價 {row['close']}" if watch
@@ -933,30 +970,35 @@ def selftest(_a) -> int:
     r = classify("X", base, 80.0, pos=pos, st={"snooze_until": "2026-12-02"}, today=t, network=False, cal=cal, live_decision=None)
     assert r["state"] == "snoozed", r
     # AMD 2026-11 案：出場 413.27、EV 價 629.6、門檻 25% → 可買區間 454.60–503.68
+    E = {"next_earnings": "2027-02-02"}
     amd = {"exit": 413.27, "thesis_id": "AMD:reentry-dual-branch", "source": "thesis"}
     inp = {"rev": {"up": 8, "down": 0, "n": 44, "have": True, "priced_in_pct": -65.9}, "req": ("SMH", 25.0),
            "ev": {"id": "AMD:e", "forecast_date": "2026-11-06", "ev_price": 629.6, "_stale": None}}
     for px, want in ((449.04, "no-trigger"), (477.24, "ready"), (508.58, "ev-fail"), (360.0, "ready")):
-        r = classify("AMD", amd, px, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs=inp)
+        r = classify("AMD", amd, px, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=inp)
         assert r["state"] == want, (px, r["state"], r["why"])
     crash = {**inp, "ev": {**inp["ev"], "spot": 449.04}}          # 預測當時 449，現在 360（−20%）→ 舊 EV 不准拿來接刀
-    r = classify("AMD", amd, 360.0, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs=crash)
+    r = classify("AMD", amd, 360.0, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=crash)
     assert r["state"] == "needs-ev" and "要重算" in r["why"], r
-    r = classify("AMD", amd, 477.24, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs=crash)
+    r = classify("AMD", amd, 477.24, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=crash)
     assert r["state"] == "ready", r
-    r = classify("AMD", amd, 477.24, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs={**inp, "ev": None})
+    r = classify("AMD", amd, 477.24, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs={**inp, "ev": None})
     assert r["state"] == "needs-ev" and not r["ev_ready"], r
-    r = classify("AMD", amd, 477.24, pos=pos, st={}, today=t, cal=None, live_decision=None,
+    r = classify("AMD", amd, 477.24, pos=pos, st=E, today=t, cal=None, live_decision=None,
                  inputs={**inp, "rev": {"up": 1, "down": 3, "n": 44, "have": True}})
     assert r["state"] == "revision-fail", r
-    r = classify("AMD", amd, 477.24, pos=pos, st={"special": {"first_filed": "2026-11-02", "form": "425", "n": 4}}, today=t, cal=None,
+    r = classify("AMD", amd, 477.24, pos=pos, st={**E, "special": {"first_filed": "2026-11-02", "form": "425", "n": 4}}, today=t, cal=None,
                  live_decision=None, inputs=inp)
     assert r["state"] == "special", r
-    r = classify("AMD", amd, 477.24, pos=pos, st={"auto_order": {"date": "2026-11-10", "order_id": "X", "qty": 6, "limit": 477.24}},
+    r = classify("AMD", amd, 477.24, pos=pos, st={**E, "auto_order": {"date": "2026-11-10", "order_id": "X", "qty": 6, "limit": 477.24}},
                  today=t, cal=None, live_decision=None, inputs=inp)
     assert r["state"] == "auto-pending", r
     r = classify("AMD", amd, 477.24, pos=pos, st={"next_earnings": "2026-11-13"}, today=t, cal=None, live_decision=None, inputs=inp)
     assert r["state"] == "blocked", r
+    # 2026-12-17：公布後 48 小時內、查不到財報日 → 都擋
+    for st_, want in (({"last_earnings": "2026-11-10", "next_earnings": "2027-02-02"}, "±48"), ({}, "查不到"), ({"next_earnings": "2026-11-01"}, "查不到")):
+        r = classify("AMD", amd, 477.24, pos=pos, st=st_, today=t, cal=None, live_decision=None, inputs=inp)
+        assert r["state"] == "blocked" and want in r["why"], r
     s = starter({"close": 139.81, "priced_in_pct": -61.6}, pos)
     assert s["shares"] == 21 and s["cash_short"] == 0, s  # $3,000 上限 → 21 股，現金夠
     s = starter({"close": 139.81, "priced_in_pct": -61.6}, {**pos, "cash": 9000})
@@ -970,15 +1012,15 @@ def selftest(_a) -> int:
     winp = {"rev": {"up": 11, "down": 0, "n": 12, "have": True, "priced_in_pct": 46.5}, "req": ("VOO", 19.0),
             "ev": {"id": "FSLY:e", "forecast_date": "2026-11-13", "ev_price": 16.61, "spot": 16.14, "_stale": None}}
     for px, want in ((16.14, "no-trigger"), (30.0, "no-trigger"), (13.9, "ready"), (13.0, "needs-ev")):
-        r = classify("FSLY", w, px, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs=winp)
+        r = classify("FSLY", w, px, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=winp)
         assert r["state"] == want and r["kind"] == "watch", (px, r["state"], r["why"])
     up = {"exit": 1900.0, "level": 1900.0, "dir": "above", "source": "watch", "alert_id": "ASML-L1-strength"}
     uinp = {"rev": {"up": 28, "down": 0, "n": 30, "have": True}, "req": ("SMH", 25.0),
             "ev": {"id": "ASML:e", "forecast_date": "2026-11-10", "ev_price": 2500.0, "_stale": None}}
     for px, want in ((1850.0, "no-trigger"), (1905.0, "ready"), (2100.0, "ev-fail")):
-        r = classify("ASML", up, px, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs=uinp)
+        r = classify("ASML", up, px, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=uinp)
         assert r["state"] == want and r["branch"] == (None if want == "no-trigger" else "high"), (px, r["state"], r["why"])
-    c = card(classify("FSLY", w, 13.9, pos=pos, st={}, today=t, cal=None, live_decision=None, inputs=winp), pos, None, t)
+    c = card(classify("FSLY", w, 13.9, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=winp), pos, None, t)
     assert c["id"].startswith("entry-FSLY-") and "開起手倉" in c["question"] and "觀察線" in c["detail"], c
     print("selftest ok")
     return 0

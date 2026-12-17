@@ -45,10 +45,12 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import exec_gates as eg  # noqa: E402
 DEFAULT_LEDGER = ROOT / "research" / "trade-ledger.jsonl"
 DEFAULT_REGISTRY = ROOT / "research" / "order-registry.json"
 DEFAULT_FLAGS = ROOT / "research" / "position-flags.json"
@@ -1019,8 +1021,8 @@ def open_flag(data, *, ticker, slug, reason, deadline, price_at_flag=None, asof=
     fid = flag_id(ticker, slug)
     asof = asof or date.today().isoformat()
     for f in data["flags"]:
-        if f["id"] == fid and f["status"] == "open":
-            return {"action": "already_open", "id": fid, "deferrals": f["deferrals"]}
+        if f["id"] == fid and f["status"] in ("open", "forced"):   # forced 也算未結，否則重新立旗會把延後次數歸零
+            return {"action": "already_open", "id": fid, "deferrals": f["deferrals"], "status": f["status"]}
     data["flags"].append({
         "id": fid, "ticker": ticker.strip().upper(), "slug": slug,
         "reason": reason, "opened": asof, "deadline": deadline,
@@ -1032,9 +1034,12 @@ def open_flag(data, *, ticker, slug, reason, deadline, price_at_flag=None, asof=
 
 def defer_flag(data, *, flag_id_, to, reason, asof=None):
     asof = asof or date.today().isoformat()
-    f = next((x for x in data["flags"] if x["id"] == flag_id_ and x["status"] == "open"), None)
+    f = next((x for x in data["flags"] if x["id"] == flag_id_ and x["status"] in ("open", "forced")), None)
     if f is None:
         return {"action": "not_found", "id": flag_id_}
+    if f["status"] == "forced":
+        return {"action": "refused_forced", "id": flag_id_, "deferrals": f["deferrals"],
+                "rule": "延後次數已滿 → 減碼 1/3，或 resolve-flag --action withdrawn 附理由"}
     # 已有用戶裁決的旗標只剩「執行」一條路——defer 等於把裁決改回待決（2026-11-04 LITE：用戶回「不 defer」後
     # 隔日 briefing 不得再以「未確認」為由 defer）
     if f.get("ruling"):
@@ -1214,6 +1219,8 @@ def cmd_snapshot_orders(args):
     reg = load_registry(args.registry)
     seen = _today(args.asof).isoformat()
     payload = fetch_orders()
+    if not isinstance(payload.get("items"), list):
+        raise SystemExit(f"委託簿抓取失敗，不更新登記簿：{str(payload)[:200]}")
     fresh = parse_orders(payload, seen)
     added, updated = 0, 0
     for oid, entry in fresh.items():
@@ -1222,6 +1229,8 @@ def cmd_snapshot_orders(args):
             # （10/13 AMAT 案：先 register-order 再快照 → 登記簿只有 rule_ref 的空殼，guard/auto_exec 的在掛買單合計少算 $2,445；
             #   XLE 案：用戶在 App 改限價，舊值 61.15 一直留著）。rule_ref / first_seen / placed 等登記欄位不動。
             cur = reg["orders"][oid]
+            if entry["filled"] > float(cur.get("filled") or 0):
+                cur["filled_on"] = seen          # 成交日（GTC 單掛出日可能早很多；R30 14 日冷卻用）
             cur.update({"last_seen": seen, "state": entry["state"], "filled": entry["filled"]})
             for k in ("symbol", "transaction", "shares", "limit_price", "avg_exe_price", "price_type",
                       "duration_type", "sec_type", "order_id", "placed"):
@@ -1229,15 +1238,21 @@ def cmd_snapshot_orders(args):
                     cur[k] = entry[k]
             updated += 1
         else:
+            if entry["filled"] > 0:
+                entry["filled_on"] = entry["placed"] or seen
             reg["orders"][oid] = entry
             added += 1
+    # 2026-12-17：REQUESTED／PARTIAL／UPDATED 也要收掉，否則送出後沒再看到的單永遠算「在掛」。今天才登記的先不動（可能還沒進委託簿）
     gone = [o for o, e in reg["orders"].items()
-            if e.get("last_seen", "") < seen and e.get("state") == "ORDER-SUBMITTED"]
+            if o not in fresh and (eg.is_open(e) or e.get("state") == "ORDER-UPDATED")
+            and (e.get("last_seen") or e.get("first_seen") or "") < seen]
     for oid in gone:
         reg["orders"][oid]["state"] = "GONE-FILLED-OR-CANCELLED"
     if seen not in reg["snapshots"]:
         reg["snapshots"].append(seen)
         reg["snapshots"].sort()
+    if not args.asof:
+        reg["snapshot_at"] = datetime.now(timezone.utc).isoformat()      # auto_exec 下單前驗：委託簿要是這一輪抓的
     save_registry(reg, args.registry)
     _emit({"snapshot_date": seen, "open_orders": len(fresh), "new": added,
            "refreshed": updated, "left_book": gone,

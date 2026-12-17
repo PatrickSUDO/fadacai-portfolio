@@ -29,6 +29,7 @@ import time
 import warnings
 from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 warnings.filterwarnings("ignore")  # silence yfinance/pandas warnings
 
@@ -44,7 +45,7 @@ JOURNAL_DIR = ROOT / "journal"
 
 # ── Config ─────────────────────────────────────────────────────────────────
 CACHE_HIST_TTL_HOURS = 24 * 7  # 7 days
-CACHE_DATES_TTL_HOURS = 24
+CACHE_DATES_TTL_HOURS = 20   # 每天 11:00 ET 跑；24 會因為早幾分鐘跑而隔天跳過
 TICKERS_PER_FETCH_DELAY = 0.3   # be polite to yfinance
 
 
@@ -223,8 +224,26 @@ def fetch_ticker_data(sym: str) -> tuple[dict | None, dict | None]:
             "eps_estimate": est,
             "days_until": days_until,
         }
+    # 上一次財報日（2026-12-17）：只存下次的話，公布後隔天快取就換成下一季，財報後 48 小時禁令等於沒有
+    # （2026-11-05 兩筆賣單）。不要求實際 EPS 已填，剛公布那天通常還沒填。
+    past_all = df.index.difference(future.index)
+    if len(past_all):
+        next_date = {**(next_date or {"next_date": None}), "last_date": past_all.max().strftime("%Y-%m-%d")}
 
     return history, next_date
+
+
+def carry_dates(sym: str, new: dict | None, old: dict | None, today: date) -> dict | None:
+    """跟上一份快取接起來：資料商把剛公布的那一季整列拿掉時，用舊快取的「下次」補成「上次」；這次抓不到就沿用舊的。"""
+    if not old:
+        return new
+    if not new:
+        return old
+    on = old.get("next_date")
+    if on and new.get("next_date") and (date.fromisoformat(new["next_date"]) - date.fromisoformat(on)).days < 45:
+        on = None                       # 下次日期只往後挪幾天 = 改期或修正預估，不是已經公布
+    seen = [d for d in (new.get("last_date"), old.get("last_date"), on) if d and d <= today.isoformat()]
+    return {**new, "last_date": max(seen)} if seen else new
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
@@ -273,6 +292,11 @@ def main() -> int:
     hist_data: dict = {}
     dates_data: dict = {}
     errors: list = []
+    try:
+        old_dates = json.loads(DATES_FILE.read_text()).get("tickers") or {}
+    except Exception:  # noqa: BLE001
+        old_dates = {}
+    today_et = datetime.now(ZoneInfo("America/New_York")).date()
 
     for i, sym in enumerate(tickers):
         if dry_run:
@@ -286,10 +310,13 @@ def main() -> int:
                 else:
                     errors.append({"ticker": sym, "error": "no historical data"})
             if refresh_dates:
+                nxt = carry_dates(sym, nxt, old_dates.get(sym), today_et)
                 if nxt is not None:
                     dates_data[sym] = nxt
         except Exception as e:
             errors.append({"ticker": sym, "error": f"{type(e).__name__}: {e}"})
+            if refresh_dates and old_dates.get(sym):
+                dates_data[sym] = old_dates[sym]
         if i < len(tickers) - 1:
             time.sleep(TICKERS_PER_FETCH_DELAY)
 

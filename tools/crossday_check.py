@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "briefing-out"
+FLAGS_JSON = OUT_DIR / "cache" / "crossday-flags.json"     # auto_exec 讀：當天反轉的標的延一日（2026-12-17 起才真的寫出來）
 TICKER = re.compile(r"\b([A-Z]{2,5})\b")
 BUY = ("加碼", "買進", "買入", "起手", "補滿", "補倉", "建倉", "進場", "掛買", "second-leg", "補至")
 SELL = ("減碼", "賣出", "清倉", "降桶", "停損", "平倉", "砍位", "汰弱", "出清", "減 1/3", "減半")
@@ -68,6 +69,22 @@ def check(today_path: Path) -> list[str]:
     return flags
 
 
+def save(today_path: Path, flags: list[str]) -> None:
+    """把結果寫給 auto_exec；沒有反轉也要寫空的，蓋掉昨天的。檔名不是日期開頭的（測試檔）不寫。"""
+    m = re.match(r"(\d{4}-\d{2}-\d{2})-telegram\.txt$", today_path.name)
+    if not m:
+        return
+    d = {"date": m.group(1), "to_buy": [], "to_sell": [], "flags": flags}
+    for f in flags:
+        hit = re.search(r"跨日反轉：([A-Z]+) .*→ 今日 (buy|sell)", f)
+        if hit:
+            d["to_" + hit.group(2)].append(hit.group(1))
+    FLAGS_JSON.parent.mkdir(parents=True, exist_ok=True)
+    tmp = FLAGS_JSON.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(FLAGS_JSON)
+
+
 def report(flags: list[str], stream=sys.stdout) -> int:
     if not flags:
         print("✅ T5.5 跨日一致性：無反轉", file=stream)
@@ -86,7 +103,9 @@ def hook_main() -> int:
     f = ((d.get("tool_input") or {}).get("file_path") or "")
     if not f.endswith("-telegram.txt"):
         return 0
-    return report(check(Path(f)), stream=sys.stderr)
+    flags = check(Path(f))
+    save(Path(f), flags)
+    return report(flags, stream=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -94,4 +113,6 @@ if __name__ == "__main__":
         sys.exit(hook_main())
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    sys.exit(report(check(Path(sys.argv[1]))))
+    found = check(Path(sys.argv[1]))
+    save(Path(sys.argv[1]), found)
+    sys.exit(report(found))

@@ -54,6 +54,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import send_briefing as sb  # noqa: E402
 from check_trading_day import is_trading_day  # noqa: E402
+import exec_gates as eg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -368,9 +369,18 @@ def handle_decision(cq_id: str, chat_id: str, mid, dec_id: str, key: str, orig: 
 
 # ── 自動執行（evening_pass.sh）的手機開關 ─────────────────────────────────────
 PLAN_JSON = ROOT / "briefing-out" / "cache" / "auto-exec-plan.json"
-NOTICE_WINDOW = ((15, 0), (15, 38))     # 美東；收盤前那輪 15:40 開始
+NOTICE_LEAD_MIN = (60, 22)              # 收盤前 60 到 22 分鐘送預告（平常日 15:00–15:38；半天交易日 12:00–12:38）
 NOTICE_RECHECK_MIN = 10                 # 乾跑沒單 → 隔這麼久再看一次
 ACT_ZH = {"BUY": "買", "SELL": "賣", "CANCEL": "撤單", "CLOSE_SPREAD": "複式單（要你手動掛，不會自動下）"}
+
+
+def pass_times(day: str) -> tuple[str, str, str]:
+    """(收盤前那輪開始, 結束, 收盤後那輪開始) 的 HH:MM；跟 evening_pass.sh 用同一個來源（exec_gates.pass_window）。"""
+    d = date.fromisoformat(day)
+    a, b = eg.pass_window("preclose", d), eg.pass_window("close", d)
+    if not a or not b:
+        return "15:40", "15:58", "16:15"
+    return a[0].strftime("%H:%M"), a[1].strftime("%H:%M"), b[0].strftime("%H:%M")
 
 
 def skip_path(state_dir, day: str) -> Path:
@@ -409,15 +419,16 @@ def preview_orders(day: str) -> tuple[list[str] | None, str]:
 
 def build_notice_text(day: str, orders: list[str] | None, when: str) -> str:
     md = date.fromisoformat(day).strftime("%m/%d")
+    t_pre, _, t_close = pass_times(day)
     out = [f"⏰ 今天（{md}）自動執行預告"]
     if orders is None:
-        out.append(f"預覽失敗：{when}。自動執行仍會照規則跑（收盤前 15:40、收盤後 16:15 ET）。")
+        out.append(f"預覽失敗：{when}。自動執行仍會照規則跑（收盤前 {t_pre}、收盤後 {t_close} ET）。")
     elif orders:
-        out.append(f"依 {when} ET 的價格，收盤前那一輪（15:40 ET）會自動下這些單：")
+        out.append(f"依 {when} ET 的價格，收盤前那一輪（{t_pre} ET）會自動下這些單：")
         out += orders
         out.append("屆時價格回到線上就不會下。")
     else:
-        out.append(f"依 {when} ET 的價格，目前沒有要下的單；到 15:40 ET 若有部位跌破線仍會下。")
+        out.append(f"依 {when} ET 的價格，目前沒有要下的單；到 {t_pre} ET 若有部位跌破線仍會下。")
     out.append("不用回覆 = 照跑。不想讓它今天動就按下面按鈕：收盤前、收盤後兩輪都跳過，明天自動恢復。")
     return "\n".join(out)
 
@@ -460,11 +471,14 @@ def cmd_notice(a) -> int:
 
 
 def maybe_auto_notice(a) -> None:
-    """poll 每分鐘順便看：美東 15:00–15:38 才動作；任何失敗都不得拖垮收按鈕。"""
+    """poll 每分鐘順便看：收盤前 60–22 分鐘才動作；任何失敗都不得拖垮收按鈕。"""
     n = now_et()
-    if not (NOTICE_WINDOW[0] <= (n.hour, n.minute) <= NOTICE_WINDOW[1]):
+    if not (12 <= n.hour < 16):         # 便宜的先擋，其餘時間不查日曆
         return
     try:
+        end = eg.session_close(n.date())
+        if end is None or not (NOTICE_LEAD_MIN[1] <= (end - n).total_seconds() / 60 <= NOTICE_LEAD_MIN[0]):
+            return
         res = send_notice(a)
         if res.get("sent"):
             print(json.dumps({"auto_notice": res}, ensure_ascii=False))
@@ -491,17 +505,23 @@ def handle_auto_exec(cq_id: str, chat_id: str, mid, day: str, arg: str, orig: st
         sp.parent.mkdir(parents=True, exist_ok=True)
         sp.write_text(f"skip via telegram {now_et().isoformat(timespec='seconds')}\n", encoding="utf-8")
         toast = "已跳過今天的自動執行"
-        line = (f"⏸ 已跳過收盤後那一輪（{ts} ET）。收盤前那輪已經跑完，已送出的單不受影響。明天自動恢復。" if pre_done
-                else f"⏸ 今天的自動執行已跳過（{ts} ET）：收盤前、收盤後兩輪都不跑，不會下任何單。明天自動恢復。")
+        running = [p for p in ("preclose", "close") if (sd / f"evening-pass-{p}-{day}.running").exists()]
+        if running:         # 2026-12-17：原本正在跑的那一輪照樣下單，這裡卻說「不會下任何單」
+            line = (f"⏸ 已跳過（{ts} ET）。{'收盤前' if running[0] == 'preclose' else '收盤後'}那一輪正在跑，會在送出下一張單之前停下；"
+                    "已經送出的不會撤，請到券商 App 看一下。明天自動恢復。")
+        else:
+            line = (f"⏸ 已跳過收盤後那一輪（{ts} ET）。收盤前那輪已經跑完，已送出的單不受影響。明天自動恢復。" if pre_done
+                    else f"⏸ 今天的自動執行已跳過（{ts} ET）：收盤前、收盤後兩輪都不跑，不會下任何單。明天自動恢復。")
         keep = ax_keyboard(day, True)
     else:
         sp.unlink(missing_ok=True)
-        hm = now_et().strftime("%H%M")
+        t_pre, t_end, t_close = pass_times(day)
+        hm = now_et().strftime("%H:%M")
         toast = "已恢復今天的自動執行"
-        if pre_done or hm > "1558":
-            line = f"✅ 已恢復（{ts} ET）：收盤前那輪已過，收盤後那一輪（16:15–19:00 ET）照跑。"
+        if pre_done or hm > t_end:
+            line = f"✅ 已恢復（{ts} ET）：收盤前那輪已過，收盤後那一輪（{t_close}–19:00 ET）照跑。"
         else:
-            line = f"✅ 已恢復（{ts} ET）：照原訂時間跑（收盤前 15:40、收盤後 16:15 ET）。"
+            line = f"✅ 已恢復（{ts} ET）：照原訂時間跑（收盤前 {t_pre}、收盤後 {t_close} ET）。"
         keep = ax_keyboard(day, False)
     append_log(a.log, {"event": "ax", "date": day, "arg": arg, "skip_file_exists": sp.exists()})
     tg.answer(cq_id, toast)

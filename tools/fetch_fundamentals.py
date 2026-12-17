@@ -39,7 +39,7 @@ SNAP_FILE = CACHE_DIR / "fundamentals-snapshot.json"
 JOURNAL_DIR = ROOT / "journal"
 
 # ── Config ─────────────────────────────────────────────────────────────────
-CACHE_TTL_HOURS = 24
+CACHE_TTL_HOURS = 20   # 每天 11:00 ET 跑；24 小時會讓隔天早幾分鐘跑的那次被當成「還新」而跳過
 TICKERS_DELAY = 0.4          # polite delay between EODHD API calls
 EODHD_BASE = "https://eodhd.com/api"
 
@@ -63,7 +63,7 @@ FUNDAMENTALS_FILTER = ",".join([
 LOW_EPS_BASE_TICKERS = {"AMD", "CRDO", "ONTO", "LITE", "BE", "MDB"}
 
 # A4 self-built anchor: AI leader tickers use target PEG 1.5 vs 1.0 for others
-# (mirrors the rule in briefing/SKILL.md Section 8.5 and stock-analysis three-anchor table)
+# (A4 only: keeps the pre-2026-12-17 three-anchor multiple so the running R3 shadow test stays comparable; skills use tools/fair_value.py)
 AI_LEADERS = {"NVDA", "AVGO", "CRWD", "AMD"}
 
 # ── A4 self-valuation projection constants ──────────────────────────────────
@@ -147,12 +147,15 @@ def get_tickers() -> list[str]:
     return []
 
 
-# ── Cache helpers (identical to earnings_history.py) ────────────────────────
+# ── Cache helpers ───────────────────────────────────────────────────────────
 def is_cache_fresh(path: Path, ttl_hours: int) -> bool:
-    if not path.exists():
+    """看「上次完整刷新」的時間，不看檔案修改時間（2026-12-17）：晚上 --ticker 補抓幾檔會重寫整個檔案，
+    原本隔天早上就把持倉的舊資料當成新的，最多連續 4 個交易日沒刷新。沒有這個欄位（舊檔）= 不新鮮。"""
+    try:
+        t = datetime.fromisoformat(json.loads(path.read_text())["full_refresh_at"])
+        return 0 <= (datetime.now(tz=timezone.utc) - t).total_seconds() < ttl_hours * 3600
+    except Exception:  # noqa: BLE001
         return False
-    age = time.time() - path.stat().st_mtime
-    return age < ttl_hours * 3600
 
 
 def atomic_write(path: Path, data: dict) -> None:
@@ -792,7 +795,8 @@ def main() -> int:
                 snapshot.get("forward_estimates"),
             )
             sv.update(compute_priced_in(sym, snapshot))   # priced_in_pct（display-only 變數）
-            result[sym] = {"snapshot": snapshot, "base_rate": base_rate, "self_valuation": sv}
+            result[sym] = {"snapshot": snapshot, "base_rate": base_rate, "self_valuation": sv,
+                           "fetched_at": datetime.now(tz=timezone.utc).isoformat()}
             sv_note = (
                 f"A4_own_pt=${sv.get('own_target_price')} ({sv['confidence']})"
                 if sv["confidence"] != "unavailable"
@@ -819,10 +823,15 @@ def main() -> int:
 
     # --ticker 模式：merge 進現有 cache（保留其他票 + 更新 generated_at 為現有，僅標 merged_at）
     merged = result
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    full_at = None if cli_tickers else now_iso
     if cli_tickers and SNAP_FILE.exists():
         try:
             existing = json.loads(SNAP_FILE.read_text())
+            full_at = existing.get("full_refresh_at")
             base = dict(existing.get("tickers", {}))
+            for v in base.values():          # 舊檔沒有逐檔時間 → 補上當時的整檔時間，不因這次合併變新
+                v.setdefault("fetched_at", existing.get("generated_at"))
             base.update(result)  # 新抓的覆蓋同名舊的，其餘保留
             merged = base
             print(f"🔗 merge：現有 {len(existing.get('tickers', {}))} 票 + 本次 {len(result)} 票 → {len(merged)} 票")
@@ -831,7 +840,8 @@ def main() -> int:
 
     payload = {
         "status": "ok" if merged else "empty",
-        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
+        "generated_at": now_iso,
+        "full_refresh_at": full_at,
         "tickers": merged,
         "errors": errors,
     }
@@ -840,7 +850,7 @@ def main() -> int:
     if errors:
         for err in errors:
             print(f"   ⚠️  {err['ticker']}: {err['error']}")
-    return 0
+    return 1 if cli_tickers and not result else 0      # 指定的票一檔都沒抓到 → 讓呼叫端知道，不要當成已更新
 
 
 if __name__ == "__main__":

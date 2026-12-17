@@ -38,6 +38,7 @@ from pathlib import Path
 R31_EXT_PCT = 5.0   # R31（2026-10-19 用戶）：板塊 ETF 收盤高於 SMA50 ≥5% → 走強分支關，只准回檔 GTC
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
+import exec_gates as eg  # noqa: E402
 
 ROSTER = ROOT / "research" / "roster.json"
 LEDGER = ROOT / "research" / "trade-ledger.jsonl"
@@ -251,21 +252,21 @@ def open_buy_orders(registry, sym):
     orders = registry.get("orders", registry)
     return [oid for oid, o in orders.items()
             if o.get("symbol") == sym and o.get("transaction") == "B" and o.get("sec_type") == 1
-            and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED"))]
+            and eg.is_open(o)]
 
 
 def open_stop_orders(registry, sym):
     orders = registry.get("orders", registry)
     return [oid for oid, o in orders.items()
             if o.get("symbol") == sym and o.get("transaction") == "S" and str(o.get("price_type")) in STOP_PRICE_TYPES
-            and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED"))]
+            and eg.is_open(o)]
 
 
 def pending_buy_notional(registry):
     orders = registry.get("orders", registry)
-    return sum((o.get("shares") or 0) * (o.get("limit_price") or 0) for o in orders.values()
+    return sum(eg.remaining(o) * (o.get("limit_price") or 0) for o in orders.values()
                if o.get("transaction") == "B" and o.get("sec_type") == 1
-               and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")))
+               and eg.is_open(o))
 
 
 def _curr_q_reported(rec, today=None):
@@ -370,13 +371,13 @@ def open_sell_orders(registry, sym):
     orders = registry.get("orders", registry)
     out = []
     for oid, o in orders.items():
-        if o.get("symbol") == sym and o.get("transaction") == "S" and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")):
-            out.append({"id": oid, "shares": o.get("shares"), "limit": o.get("limit_price")})
+        if o.get("symbol") == sym and o.get("transaction") == "S" and eg.is_open(o):
+            out.append({"id": oid, "shares": eg.remaining(o), "limit": o.get("limit_price")})
     return out
 
 
 def open_flags(flags, sym):
-    return [f for f in flags.get("flags", []) if f.get("ticker") == sym and f.get("status") == "open"]
+    return [f for f in flags.get("flags", []) if f.get("ticker") == sym and f.get("status") in ("open", "forced")]
 
 
 def last_r23_trim_date(flags, sym, fills=None, since=None):
@@ -594,7 +595,9 @@ def build_state(*, sync_alerts=False):
     alerts = _load_json(ALERTS, {"alerts": []})
     theses = _load_json(THESES, {"theses": []})
     earn = _load_json(EARN, {}).get("tickers", {})
+    earn_hist = _load_json(EARN.with_name("earnings-history.json"), {})
 
+    live_at = dt.datetime.now(dt.timezone.utc).isoformat()      # 持倉是什麼時候抓的；auto_exec 下單前驗，guard 當掉留下的舊檔不能用
     live = live_positions()
     if live:
         eq = live["equities"]
@@ -617,8 +620,8 @@ def build_state(*, sync_alerts=False):
     # 零股殘影（2026-12-11 AMAT 案：15 股清倉後 DRIP 留 0.018 股，API 只收整數股賣不掉）→ 不足 1 股且市值 <$50 視同 dust，不報無桶別
     dust |= {s for s, v in eq.items() if 0 < v["qty"] < 1 and ((v.get("last") or 0) * v["qty"]) < 50}
     held = [s for s, v in eq.items() if v["qty"] > 0 and s not in dust and s not in cash_eq]
-    fund = _load_json(FUND, {})
-    fund = fund.get("tickers", fund)
+    fund_doc = _load_json(FUND, {})
+    fund = fund_doc.get("tickers", fund_doc)
     bench_cfg = _load_json(ROOT / "research" / "bench.json", {})
     bench = [s for s in (bench_cfg.get("L1", []) + bench_cfg.get("L2", [])) if s not in held]
     # R39 候補池上限（2026-12-06 用戶「維護池子大小、避免注意力分散」）：超上限、L2 與左側名單重複、
@@ -644,7 +647,7 @@ def build_state(*, sync_alerts=False):
             gaps.append(f"R39 寄存 {sym} 的警報 {aid} 已失效 → 自 bench.json parked 移除（要留就重掛警報）")
     mkt = market_frame(held + bench)
     spy_ret90 = (mkt.get("SPY") or {}).get("ret90")
-    add_candidates, sleeve_actions, washout_candidates = [], [], []
+    add_candidates, add_blocked, sleeve_actions, washout_candidates = [], [], [], []
     if total is None and live is None:
         total = None
 
@@ -697,8 +700,10 @@ def build_state(*, sync_alerts=False):
         al = alerts_for(alerts, sym)
         th = pending_theses(theses, sym)
         e = earn.get(sym, {})
-        earn_days = e.get("days_until")
-        in_earn_window = earn_days is not None and -EARN_WINDOW_DAYS <= earn_days <= EARN_WINDOW_DAYS
+        # 2026-12-17：每次重算天數（快取裡的 days_until 是抓取當天的）；上次、下次財報都看，公布後 48 小時才擋得住
+        e_dates = eg.earnings_dates_of(sym, {"tickers": earn}, earn_hist)
+        earn_days = (dt.date.fromisoformat(e["next_date"]) - today).days if e.get("next_date") else None
+        in_earn_window = eg.earnings_near(e_dates, today, EARN_WINDOW_DAYS) is not None
         pair_due = [t["id"] for t in th if "pair" in t["id"].lower()]
 
         # ── gaps ──
@@ -873,6 +878,12 @@ def build_state(*, sync_alerts=False):
                   and mf.get("sma50") and last and last > mf["sma50"] and above_e200
                   and weight is not None and weight < R30_MAX_WEIGHT_BY_BUCKET.get(bucket, R30_MAX_WEIGHT)
                   and not buy_lock and not in_earn_window)
+        # 2026-12-17：加碼靠「獲利預估上修」與「不在財報窗」，這兩項資料過舊或缺就不加（原本會拿舊資料當新的）
+        if add_ok:
+            why_not = ("獲利預估修正超過 72 小時沒更新" if not eg.fresh(eg.fund_fetched_at(fund_doc, sym), eg.FUND_MAX_AGE_H * 60)
+                       else "查不到財報日" if not e.get("next_date") else None)
+            if why_not:
+                add_blocked.append({"symbol": sym, "why": why_not}); add_ok = False
         if add_ok:
             room = min(R30_MAX_USD, (R30_MAX_WEIGHT_BY_BUCKET.get(bucket, R30_MAX_WEIGHT) - weight) / 100 * total) if total else R30_MAX_USD
             add_candidates.append({"symbol": sym, "bucket": bucket, "sector_etf": sec_etf, "weight_pct": round(weight, 2), "unrealized_pct": round(unreal, 1),
@@ -1140,12 +1151,12 @@ def build_state(*, sync_alerts=False):
     except Exception as e:  # noqa: BLE001
         gaps.append(f"R37 檢查略過（{type(e).__name__}）")
 
-    state = {"asof": today.isoformat(), "source": source, "total_account_value": total, "cash": cash,
+    state = {"asof": today.isoformat(), "live_at": live_at, "source": source, "total_account_value": total, "cash": cash,
              "embedded_leverage": emb,
              "pending_buy_notional": round(pend_buy, 2), "idle_cash": round(idle, 2) if idle is not None else None,
              "parked_cash_equiv": parked, "cash_equivalents": sorted(cash_eq),
              "n_positions": n, "max_positions": max_pos, "positions": rows, "gaps": gaps,
-             "weakest_two": weakest_two, "add_candidates": add_candidates, "washout_candidates": washout_candidates,
+             "weakest_two": weakest_two, "add_candidates": add_candidates, "add_blocked": add_blocked, "washout_candidates": washout_candidates,
              "rotation": rotation, "pool": pool_info, "sector_gate": sector_gate,
              "sleeve": {"weight_pct": round(sleeve_w, 2), "since": sleeve_since, "acct_peak_since": acct_peak,
                         "acct_dd_pct": round(acct_dd, 1) if acct_dd is not None else None, "actions": sleeve_actions,
@@ -1305,7 +1316,9 @@ def main():
     args = ap.parse_args()
 
     state = build_state(sync_alerts=args.sync_alerts)
-    STATE_OUT.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    tmp = STATE_OUT.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    tmp.replace(STATE_OUT)
     try:
         table = render_table(state)
     except Exception as e:  # noqa: BLE001

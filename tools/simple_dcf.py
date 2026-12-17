@@ -4,7 +4,7 @@ simple_dcf.py — 自建 2-stage DCF（取代 FMP free tier 缺的 getDCFValuati
 
 純 stdlib、無外部依賴、deterministic。Skill 把已從 yfinance MCP 抓到的
 FCF / shares / cash / debt / growth 餵進來，得到內在價值/股，作 sanity flag
-（不進 EV，僅與三錨點公允價交叉）。
+（不進 EV，僅與一年後基準價交叉）。
 
 用法：
   python3 tools/simple_dcf.py --fcf 2269700096 --shares 875553173 \\

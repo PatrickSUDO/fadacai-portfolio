@@ -626,11 +626,11 @@ def _build_parser():
     r.add_argument("--note", default="")
     r.add_argument("--next-action", default="", dest="next_action")
     r.add_argument("--asof", default=None)
-    # Optional valuation-impact fields (D2 三錨點公允價影響)
+    # Optional valuation-impact fields (D2 公允價（fair_value.py 基準）影響)
     r.add_argument("--fair-value-before", type=float, default=None, dest="fair_value_before",
-                   help="三錨點公允價（resolve 前，EV 快照）")
+                   help="公允價（fair_value.py 基準）（resolve 前，EV 快照）")
     r.add_argument("--fair-value-after", type=float, default=None, dest="fair_value_after",
-                   help="三錨點公允價（resolve 後，thesis 成分已調整）")
+                   help="公允價（fair_value.py 基準）（resolve 後，thesis 成分已調整）")
     r.add_argument("--price-impact-pct", type=float, default=None, dest="price_impact_pct",
                    help="(fair_value_after - fair_value_before) / fair_value_before × 100")
     r.add_argument("--impact-decomp", default=None, dest="impact_decomp",

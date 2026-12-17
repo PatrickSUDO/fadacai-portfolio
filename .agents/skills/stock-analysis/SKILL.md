@@ -25,19 +25,19 @@ Generate a standardized research report for one or more stock tickers.
 - `briefing-out/cache/macro-snapshot.json` — 用於 Step 0e 第一性檢查的 macro ground state
 - `briefing-out/cache/earnings-history.json` — 該 TICKER 的 trailing 8Q beat rate + surprise
 - `briefing-out/cache/earnings-dates.json` — 該 TICKER 的下次 earnings 日期
-- `briefing-out/cache/fundamentals-snapshot.json`（TTL 24h）— TICKER 的三錨點輸入（pe_ratio/peg_ratio/wall_street_target/growth/margins）+ `forward_estimates`（賣方共識 fwdEPS curr_fy/next_fy + EPS 修正動能）
+- `briefing-out/cache/fundamentals-snapshot.json`（TTL 24h）— TICKER 的 `forward_estimates`（賣方共識 fwdEPS curr_fy/next_fy + EPS 修正動能）
 
 若 TICKER **不在** earnings cache 中（如新標的）→ 跑一次 `python3 tools/earnings_history.py --force`；或標 `(earnings cache miss)`。
 
 fundamentals cache 處理：
-- TICKER 在 cache 且 mtime < 30h → **使用**，供三錨點估值 + probability agent 1d/1h
-- TICKER 不在 cache 或 mtime > 30h → **先跑 `python3 tools/fetch_fundamentals.py --ticker TICKER`**（單票 fetch + merge 進 cache，含 A4 `self_valuation`），再讀 cache。**這樣 cache miss/stale 也能取得 A4**，不再直接標 `(self-val N/A)`。Agent 3 仍同批抓 `get_fundamentals_snapshot` + `get_earnings_history` 作即時三錨點交叉（fetch_fundamentals 失敗時的 fallback）。
+- TICKER 在 cache 且 mtime < 30h → **使用**，供一年後基準價（`tools/fair_value.py`）+ probability agent 1d/1h
+- TICKER 不在 cache 或 mtime > 30h → **先跑 `python3 tools/fetch_fundamentals.py --ticker TICKER`**（單票 fetch + merge 進 cache，含 A4 `self_valuation`），再讀 cache。**這樣 cache miss/stale 也能取得 A4**，不再直接標 `(self-val N/A)`。Agent 3 仍同批抓 `get_fundamentals_snapshot` + `get_earnings_history` 作即時核對（fetch_fundamentals 失敗時的 fallback）。
 - 只有 `fetch_fundamentals --ticker` **真的失敗**（EODHD 無資料/token 缺）才標 `(self-val N/A)`。
-- `pe_ratio == 0.0 / null` → 丟棄 A1 錨；`peg_ratio == 0.0 / null` → 丟棄 A2 錨，標 `(anchor unavailable)`
+- `highlights.pe_ratio` 是公認會計原則的落後本益比，**不拿來乘前瞻 EPS**（H15）
 
 這些 cache 資料用於：
 - Section「Investment Thesis」: 引用 trailing 8Q beat rate 強化/弱化基本面論點
-- Section「三錨點公允價」: A1/A2/A3 錨點計算 Fair PE + EV（取代手寫點估計）
+- Section「一年後基準價」: `tools/fair_value.py` 的三情境當起點 + EV（取代手寫點估計）
 - Section「Verdict」前呼叫 `probability-honesty-checker` 時，**強制**將 macro + base rate 帶入 prompt（Step 1d、1h、1i 必填）
 
 ### `--current` 模式 — 整合持倉與計畫
@@ -301,17 +301,18 @@ Use `mcp__eodhd-mcp__get_sentiment_trend` and `mcp__eodhd-mcp__get_news_sentimen
 - **核心 thesis：** [1 句可驗證命題，非 narrative]
 - **證偽條件：** [2-3 個 falsifiable 觀察點 — 量化指標 / 事件 / 時程]
 
-**三錨點 Fair PE 計算（D1，必做）：**
+**一年後基準價（D1，必做；2026-12-17 用戶核准，取代三錨點中位數）：**
 
-| 錨點 | 值 | 說明 |
-|------|----|------|
-| A1 市場 PE | EODHD `pe_ratio` | 0.0/null → N/A |
-| A2 PEG 錨 | `peg_ratio × growth%`（AI龍頭 PEG基準=1.5，其餘=1.0） | 0.0/null → N/A |
-| A3 分析師錨 | `wall_street_target ÷ fwdEPS`；fwdEPS 優先 `forward_estimates.curr_fy.eps_avg`（真實共識）→ `next_fy.eps_avg` → `eps_ttm×(1+growth)` 近似 | 任一缺 → N/A |
-| **A4 自建錨（分歧）** | `self_valuation.own_target_price`（cache miss/stale 已由 `fetch_fundamentals.py --ticker` 補抓）| `unavailable`（真失敗才）→ `(self-val N/A)`；`low` → `⚠️低信心`；**A4 不進 median，不進 EV — 僅做分歧 flag** |
+```bash
+python3 tools/fair_value.py TICKER=現價 [--fy2-eps <再下一財年 EPS 共識>]
+```
 
-- **基準 Fair PE** = median(A1, A2, A3)（A4 排除在外）；**樂觀** = max × 1.25（上限 current_PE × 1.25）；**悲觀** = min × 0.70
-- **FwdEPS 情境**：基準=analyst 共識 fwdEPS（`forward_estimates.curr_fy.eps_avg`，缺則 next_fy，再缺才用 `eps_ttm×(1+growth)` 近似；cache `self_valuation.a3_fwdeps_source` 已標來源）；樂觀=基準×(1+min(avg_surprise%,15%))；悲觀=基準×(1−5%/10%)
+- 工具算的是起點：今天的前瞻本益比 × 一年後的前瞻 EPS，樂觀本益比 ×1.25、悲觀 ×0.70。**先查再下一財年的 EPS 共識並用 `--fy2-eps` 帶入**；財年快結束時，一年後的 EPS 幾乎全看它（工具會標「靠代理成長率」）。真的查不到才用工具的代理值，報告要註明。
+- **每個情境要寫出自己的兩個假設**：一年後市場看的 EPS、屆時的前瞻本益比。與工具起點不同就寫原因（例：成長放緩、週期高峰、利率）。倍數通常是最大的不確定來源，不要默認不變。
+- 必須滿足 樂觀 > 基準 > 悲觀，不滿足 = 假設有誤，重算。悲觀價高於現價時要特別說明為什麼最壞也不虧（舊公式最常見的錯誤徵兆）。
+- **分析師目標價只列參考**：目標價 ÷ EPS 再乘回 EPS 是循環，不構成獨立證據。
+- `N/A`（下一財年 EPS ≤ 0 或缺共識）→ 改用營收倍數、淨值倍數或 EV/EBITDA，`--note` 的 method 照實寫。
+- **A4 自建錨（分歧）**：`self_valuation.own_target_price`（cache miss/stale 已由 `fetch_fundamentals.py --ticker` 補抓）；`unavailable` → `(self-val N/A)`；`low` → `⚠️低信心`；不進基準價、不進 EV，僅做分歧 flag。
 - **EPS 修正動能**：`forward_estimates` 另帶 `eps_revision_30d_pct` + `revisions_up/down_30d`，30 日共識上修=guidance 偏正領先訊號，供 thesis/P3 引用（非估值輸入）
 - stock-analysis 單股深度**每次都做 DCF 交叉**，改用**自建 `tools/simple_dcf.py`**（FMP free tier 無 getDCFValuation）：把 Agent 1 yfinance 已抓的數字餵進去——
   ```bash
@@ -322,11 +323,11 @@ Use `mcp__eodhd-mcp__get_sentiment_trend` and `mcp__eodhd-mcp__get_news_sentimen
 
 - **機率分布：**
 
-  | 情境 | 機率 | FwdEPS | A1 | A2 | A3 | Fair PE | 公允價 |
-  |------|------|--------|-----|-----|-----|---------|--------|
-  | 樂觀 | XX% | $X | XX | XX | XX | XX（max×1.25） | $XXX |
-  | 基準 | XX% | $X | — | — | — | XX（median） | $XXX |
-  | 悲觀 | XX% | $X | XX | XX | XX | XX（min×0.70） | $XXX |
+  | 情境 | 機率 | 一年後前瞻 EPS | 屆時前瞻本益比 | 公允價 | 與工具起點不同的原因 |
+  |------|------|---------------|---------------|--------|--------------------|
+  | 樂觀 | XX% | $X | XX | $XXX | … |
+  | 基準 | XX% | $X | XX | $XXX | … |
+  | 悲觀 | XX% | $X | XX | $XXX | … |
 
   Expected value = Σ(機率 × 公允價) = $XXX → vs 現價 $XXX：±X%
 
@@ -381,10 +382,10 @@ raw data 必須是 fact 數值，**不能** 是 derived label。技術面只給 
 
 **Raw data（只給 fact 數值，無 derived label）：**
 
-**估值（純數字 — 三錨點原始值，讓 Codex 自行推導 Fair PE）：**
+**估值（純數字 — 讓 Codex 自行推導一年後的 EPS 與倍數）：**
 - 現價：$XXX
 - Trailing PE：XX / Forward PE：XX / PEG：X.X / P/S：X.X / EV/EBITDA：XX
-- Forward EPS：$X.XX / FY 估算 EPS：$X.XX
+- 本財年 / 下一財年 / 再下一財年 EPS 共識：$X.XX / $X.XX / $X.XX（缺就寫無），本財年結束日 YYYY-MM-DD
 - 分析師 median PT：$XXX
 - EODHD earnings base rate：N/8 beat, avg_surprise X.X%（或 unreliable-low-base）
 - Market Cap：$XXB
@@ -430,19 +431,16 @@ raw data 必須是 fact 數值，**不能** 是 derived label。技術面只給 
 
 2. **證偽條件**（2-3 個 falsifiable 觀察點 — 量化指標 / 事件 / 時程）
 
-3. **機率分布表（三錨點 Fair PE，自行推導不依賴 Claude 的計算）：**
+3. **機率分布表（自行推導，不依賴 Claude 的計算）：**
 
-   先導出你自己的三錨點：
-   - A1 = Trailing PE（市場隱含）
-   - A2 = PEG × growth%（成長合理倍數；AI 龍頭 PEG=1.5，其餘=1.0）
-   - A3 = 分析師 median PT ÷ fwdEPS（賣方共識隱含）
-   - base = median(A1,A2,A3)；bull = max × 1.25（上限 current_PE × 1.25）；bear = min × 0.70
+   公允價 = 一年後市場會看的前瞻 EPS × 屆時的前瞻本益比。兩者口徑要一致（共識 EPS 是非公認會計原則，
+   不要乘上公認會計原則的落後本益比）；分析師目標價只當參考，不能拿來反推倍數。
 
-   | 情境 | 機率 | FwdEPS | Fair PE（推導方式） | 公允價 |
-   |------|------|--------|-----------------|--------|
-   | 樂觀 | XX% | $X | XX（A?錨 × 1.25） | $XXX |
-   | 基準 | XX% | $X | XX（median） | $XXX |
-   | 悲觀 | XX% | $X | XX（A?錨 × 0.70） | $XXX |
+   | 情境 | 機率 | 一年後前瞻 EPS | 屆時前瞻本益比（理由） | 公允價 |
+   |------|------|---------------|----------------------|--------|
+   | 樂觀 | XX% | $X | XX | $XXX |
+   | 基準 | XX% | $X | XX | $XXX |
+   | 悲觀 | XX% | $X | XX | $XXX |
 
    Expected Value = Σ(機率 × 公允價) = $XXX → vs 現價 $XXX：±X%
 
@@ -519,14 +517,14 @@ raw data 必須是 fact 數值，**不能** 是 derived label。技術面只給 
 
 由 `tools/reentry_ev_runner.sh` 收盤後無人值守呼叫（也可手動）。目的只有一個：替 `tools/reentry_gate.py` 產出一筆可機械判定的 365 日 EV。**2026-11-13 起也用於觀察警報的名字（未持有個股的到價警報，例 FSLY、ASML）**：從沒持有過的名字沒有出場價，略過「對出場價」的比較，其餘要求相同，`ev_ledger add` 的 slug 仍用 `reentry-365d-ev`（閘門只認這個 slug 的 365 日預測）。候選還沒到價也會先跑（出場後就備好，到價那天早上才能直接判定）。照預設模式（純獨立分析）跑完整報告，另加以下硬性要求：
 
-1. **先查特殊情況**：近 180 天有沒有併購類申報或公告（Form 425／DEFM14A／S-4、8-K Item 1.01 合併協議）。有 → 不套三錨點，改用併購套利框架（換股比例或現金對價 × 成交機率 ＋ 破局時的獨立價值），報告第一段寫明「這檔已是併購標的」。LITE 2026-11 案：被 Marvell 以 4.5 股換股收購後，價格由換股比例錨定，原撿回理由不適用。
-2. **機率分布照常交給 `probability-honesty-checker`**，prompt 必帶：`python3 tools/ev_ledger.py stats` 的校準段（實際 − EV 平均誤差、三情境預測機率 vs 實際發生率）；以及「三錨點照規則列出，另用『一年後市場會看的財年 EPS × 屆時前瞻本益比』交叉檢查，兩套差距大時說明採用哪一套」。2026-11-12 四檔實測：三錨點把公認會計原則的落後本益比套在非公認會計原則的前瞻 EPS 上，四檔都高估（公式本身待 /trade-review 裁決，本模式不改規則，只要求兩套並列）。
+1. **先查特殊情況**：近 180 天有沒有併購類申報或公告（Form 425／DEFM14A／S-4、8-K Item 1.01 合併協議）。有 → 不套本益比法，改用併購套利框架（換股比例或現金對價 × 成交機率 ＋ 破局時的獨立價值），報告第一段寫明「這檔已是併購標的」。LITE 2026-11 案：被 Marvell 以 4.5 股換股收購後，價格由換股比例錨定，原撿回理由不適用。
+2. **機率分布照常交給 `probability-honesty-checker`**，prompt 必帶：`python3 tools/ev_ledger.py stats` 的校準段（實際 − EV 平均誤差、三情境預測機率 vs 實際發生率）；以及 `python3 tools/fair_value.py TICKER=<收盤> --fy2-eps <再下一財年共識>` 的輸出當起點（必查共識；查不到時不帶，並在 `--note` 寫明用了代理值）（2026-12-17 起取代三錨點，H15），情境要寫明一年後 EPS 與屆時本益比，與起點不同就說原因。
 3. **收尾必做（閘門只讀這一筆）**：
    ```
    python3 tools/ev_ledger.py add --ticker TICKER --slug reentry-365d-ev --horizon-days 365 --spot <收盤> \
      --p-bull XX --p-base XX --p-bear XX --fv-bull XXX --fv-base XXX --fv-bear XXX --ev-price XXX \
      --source stock-analysis --model <本次模型> --thesis-ref TICKER:<本次登錄的 thesis slug> --p-up-given-thesis XX \
-     --priced-in-pct=<cache 值> --note "method=<fwdPE-cross|three-anchor|merger-arb>；<一句最大的不確定來源>"
+     --priced-in-pct=<cache 值> --note "method=<fwdPE-cross|merger-arb|其他實際用的方法>；<一句最大的不確定來源>"
    ```
    同 slug 會覆寫舊的 pending 預測。沒登這一筆 = 這次評估失敗，runner 會當失敗處理。
 4. **不做的事**：不下單、不撤單、不掛警報、不登 `decision_ledger`、不發 Telegram。過不過 R35 由 `reentry_gate.py` 機械判定；2026-11-13 起過門檻的由隔天早上 briefing 用即時價重判後直接掛起手倉（≤ $3,000），所以**這一筆 EV 會直接驅動真實買單**——`--ev-price` 與三情境公允價務必是機率分布表算出來的原數字，`--spot` 必填當日收盤（閘門用它判「股價是否已比預測時低 15% 以上」）。本模式的 Verdict 第一行仍照「R35 基準門檻」節寫 PASS／FAIL。

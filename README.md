@@ -39,7 +39,7 @@
 | 機制 | 工具 / 入口 | 說明 |
 |---|---|---|
 | 第一性紀律 + 機率誠實 agent | 所有 skill 的 Step 0e、`probability-honesty-checker` | thesis / 證偽條件 / 機率分布 + EV，禁 default bell shape 與質性語言；thesis-driven 分支必做 priced-in 檢查 |
-| 三錨點估值 + A4 影子錨 | `tools/fetch_fundamentals.py` | 市場隱含 PE / PEG / 分析師 PT 三角定位；自建盈利觀 vs Street 分歧旗標（display-only） |
+| 一年後基準價 + A4 影子錨 | `tools/fair_value.py`、`tools/fetch_fundamentals.py` | 前瞻本益比 × 一年後前瞻 EPS；自建盈利觀 vs Street 分歧旗標（display-only） |
 | 四本自我驗證帳 | `thesis_ledger.py`、`ev_ledger.py`、`source_credit.py`、`shadow_signals.py` | 事前登錄、到期機械驗收；`ev_ledger.py stats` 出 Brier skill score、獨立 n、in_range、thesis × 定價 2×2 |
 | 規則命中率帳 + 統計判讀 | `tools/rule_stats.py`、`/trade-review` | 巧合機率欄機械寫回、`--check` 抓漏；每兩週歸因每筆成交（系統 vs 自主），交易 α / 持有 α / beta capture 三並列指標 |
 | 持倉守門 + 旗標紀律 | `tools/position_guard.py`、`trade_ledger.py flag` | 每日掃 R14 / R23 / R8 / >10% / 財報窗 / 桶別缺口；旗標延後計次、第 3 次強制 |
@@ -112,7 +112,7 @@ MCP 安裝與環境變數完整說明見 [`docs/setup.md`](docs/setup.md)。個�
 - [`docs/setup-troubleshooting.md`](docs/setup-troubleshooting.md) — 從零安裝實際會卡住的 7 個踩坑速查
 - [`docs/briefing-auto-send.md`](docs/briefing-auto-send.md) — Telegram/Email 自動推送完整設定、pipeline 架構、疑難排解
 - [`docs/fmp-containerization.md`](docs/fmp-containerization.md) — fmp-mcp 容器化架構、watchdog、日常操作與回滾
-- [`docs/methodology.md`](docs/methodology.md) — 方法論細節：第一性紀律、三錨點估值、各帳本、統計紀律、機械執行層、如何擴展
+- [`docs/methodology.md`](docs/methodology.md) — 方法論細節：第一性紀律、一年後基準價、各帳本、統計紀律、機械執行層、如何擴展
 - [`docs/thesis-ledger.md`](docs/thesis-ledger.md) — Thesis Ledger 資料模型、去重機制、CLI、驗收流程
 - [`docs/leading-indicators.md`](docs/leading-indicators.md) — 發現層先行指標五 block 架構與防假訊號設計
 - [`docs/source-credit.md`](docs/source-credit.md) — 來源信用系統：計分公式、tier 升降規則、X API 成本控管

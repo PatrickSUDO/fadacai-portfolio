@@ -24,11 +24,11 @@ Generate a comprehensive portfolio report from the user's live brokerage positio
 - `briefing-out/cache/macro-snapshot.json` — 供 Step 0e 與 probability-honesty-checker Step 1i
 - `briefing-out/cache/earnings-history.json` — 供 Section F Key Alerts、Section G 個股 thesis、及 probability-honesty-checker Step 1d base rate
 - `briefing-out/cache/earnings-dates.json` — 供 Section F earnings window 警示
-- `briefing-out/cache/fundamentals-snapshot.json`（TTL 24h，`tools/fetch_fundamentals.py` 預載）— 供 Section G3.5 三錨點估值、probability-honesty-checker Step 1d/1h
+- `briefing-out/cache/fundamentals-snapshot.json`（TTL 24h，`tools/fetch_fundamentals.py` 預載）— 供 Section G3.5 一年後基準價、probability-honesty-checker Step 1d/1h
 - `briefing-out/cache/leading-indicators.json`（TTL 20h，`tools/fetch_leading.py` 預載，配置 `research/leading-config.json`）— 供 Section F 🚦 regime-break / 台股月營收轉負 / revision decel 旗標（**display-only，記錄不阻擋，同影子訊號 A4**）；`revision_delta.status == "warming_up"` → 不產生 decel 旗標；block `carried_forward` → 標前日值
 
 判定 fundamentals cache：
-- `status == "ok"` 且 mtime < 30h → **使用**（Section G3.5 三錨點計算直接取 highlights）
+- `status == "ok"` 且 mtime < 30h → **使用**（Section G3.5 由 `tools/fair_value.py` 讀）
 - `status == "skipped"` / mtime > 30h / 缺失 → 標 `⚠️ Fundamentals cache stale/missing`，派 Agent 即時補抓（同 briefing Deep 模式）：
   ```
   Agent(subagent_type="data-collector"):
@@ -61,7 +61,7 @@ python3 tools/thesis_ledger.py due      # 取到期清單 + 自動 expire sweep
 ```
 
 `公允價 before→after` 與 `價格影響` 欄：有 resolve 且帶 impact 旗標時填入，reschedule 留空。D2 三桶分解（passed/failed/partial）同 briefing Step 0.7 邏輯：
-- **passed** → D1 三錨點用新數字重算 `fair_value_after`；`price_impact_pct = (after−before)/before`
+- **passed** → 用新共識重跑 `tools/fair_value.py`，`fv_base` = `fair_value_after`；`price_impact_pct = (after−before)/before`
 - **failed** → 同上但用惡化輸入（成長減速/砍 guide）
 - **partial** → `impact_decomp = "thesis +X%(基本面)/multiple −Z%(re-rate)=net −W%"`
 
@@ -241,25 +241,17 @@ Use `mcp__yfinance-advanced__get_stock_info` for financial data.
 
 | 標的 | Forward PE | P/S | Revenue Growth | Gross Margin | FCF | Analyst Rating | Target Price | Upside |
 
-**G3.5 三錨點公允價（D1 三角定位，全 >3% 持倉）**
+**G3.5 一年後基準價（全 >3% 持倉；2026-12-17 取代三錨點，規則同 briefing Section 8.5）**
 
-資料：Step 0.5 fundamentals-snapshot.json cache（已預載）
-
-三錨點計算規則（同 briefing Section 8.5，以下為簡化版）：
-
-| 錨點 | 欄位 | 缺值處理 |
-|------|------|---------|
-| A1 市場 PE | `highlights.pe_ratio` | 0.0/null → 標 N/A |
-| A2 PEG 錨 | `peg_ratio × growth%`；AI 龍頭 PEG=1.5，其餘=1.0 | 0.0/null → 標 N/A |
-| A3 分析師錨 | `wall_street_target ÷ fwdEPS`；fwdEPS 來源優先序 `forward_estimates.curr_fy.eps_avg`（真實共識）→ `next_fy.eps_avg` → `eps_ttm×(1+growth)` 近似（cache `self_valuation.a3_fwdeps_source` 已標來源）| 任一缺 → 標 N/A |
-| **A4 自建錨** | `self_valuation.own_target_price`（cache 已算） | `unavailable` → `(N/A)`；`low` → `⚠️`；**不進 median** |
-
-情境 FairPE：base=median(A1,A2,A3)（A4 排除）；bull=max×1.25（上限 current_PE×1.25）；bear=min×0.70
+```
+python3 tools/fair_value.py T1=現價 T2=現價 …
+```
+工具輸出直接填表，不手算；N/A 照抄原因。基準假設前瞻本益比不變，只說「獲利預估隱含多少」，不單獨當加減碼理由。
 
 輸出表（Full/Deep tier 才出 A4 欄）：
 ```
-| 標的 | 現價 | A1 PE | A2 PEG錨 | A3 PT錨 | Fair PE(基/牛/熊) | FwdEPS | 公允價(基/牛/熊) | A4自建目標 | A4vsA3% | 偏離基準% | 備註 |
-|------|------|-------|---------|---------|-----------------|--------|----------------|----------|---------|---------|------|
+| 標的 | 現價 | 前瞻本益比 | 一年後前瞻 EPS | 一年後 樂觀/基準/悲觀 | 基準對現價 | A4自建目標 | A4vsA3% | 備註 |
+|------|------|-----------|---------------|----------------------|-----------|-----------|---------|------|
 ```
 
 A4 欄規則：
@@ -267,8 +259,6 @@ A4 欄規則：
 - `A4vsA3% = (own_target − wall_street_target) / wall_street_target`
 - |A4vsA3%| > 20% → 備註欄加：「我較 Street 樂觀」/ 「我較 Street 保守」
 - **EPS 修正動能（備註欄）**：讀 `forward_estimates.curr_fy`，`revisions_up_30d ≫ down_30d` 或 `eps_revision_30d_pct > 0` → 標 `共識上修↑`（guidance 偏正領先訊號）；反之 `共識下修↓`。僅 flag，非估值輸入
-
-偏離 > ±30% → 標 `⚠️ 大幅偏離`；偏離 > ±50% → 標 `⚠️⚠️ 異常大偏離，錨點可能失效`
 
 **G4. 近期新聞 (Recent News)**
 Use `mcp__yfinance-advanced__get_yahoo_finance_news` for each major holding.

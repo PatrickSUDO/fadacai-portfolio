@@ -55,9 +55,23 @@ def load_alerts() -> dict:
 
 
 def save_alerts(data: dict) -> None:
-    ALERTS_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    tmp = ALERTS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(ALERTS_FILE)
+
+
+def save_fired_state(data: dict) -> None:
+    """輪詢結束只回寫觸發狀態，不整檔覆蓋（2026-12-17）：抓價要十幾秒，這段時間別的程式（guard／閘門／影子帳，
+    有些不經本工具的鎖）新增或撤掉的警報，原本會被輪詢開始時讀到的舊內容蓋掉。"""
+    fresh = load_alerts()
+    polled = {a["id"]: a for a in data["alerts"]}
+    for a in fresh["alerts"]:
+        p = polled.get(a["id"])
+        if p:
+            for k in ("last_fired", "fired_count", "status", "mode"):
+                if k in p:
+                    a[k] = p[k]
+    save_alerts(fresh)
 
 
 def in_market_window(ts: datetime) -> bool:
@@ -215,7 +229,7 @@ def evaluate(dry_run: bool = False, force: bool = False) -> int:
                 fh.write(json.dumps(q, ensure_ascii=False) + "\n")
     if not fired:
         if quiet and not dry_run:
-            save_alerts(data)
+            save_fired_state(data)
         print(f"[{ts:%H:%M} ET] {len(active)} active, none fired" + (f"（{len(quiet)} 觀察型記檔不推）" if quiet else ""))
         return 0
 
@@ -224,7 +238,7 @@ def evaluate(dry_run: bool = False, force: bool = False) -> int:
         print("[DRY-RUN] would send:\n" + msg)
         return 0
     send_telegram(msg)
-    save_alerts(data)
+    save_fired_state(data)
     print(f"[{ts:%H:%M} ET] sent {len(fired)} alert(s)" + (f"，{len(quiet)} 觀察型記檔" if quiet else ""))
     return 0
 
@@ -322,16 +336,29 @@ def cmd_test() -> int:
     return 0
 
 
+LOCK_WAIT_S = 25   # 呼叫端（auto_exec 等）的 subprocess timeout 是 30 秒，要先一步回報失敗
+
+
+def acquire_lock(wait_s: float):
+    """單一執行者鎖：launchd StartInterval 在 Mac 睡醒補跑時可能與正常排程重疊，兩個行程各發一次同一警報 → run 搶不到就略過。
+    add／remove 改為等待（2026-12-17）：原本也是略過並回傳 0，撞上輪詢時警報沒寫入、呼叫端卻以為成功。"""
+    import fcntl
+    import time
+    fh = open(ROOT / "briefing-out" / ".price-alerts.lock", "w")
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.5)
+
+
 def main() -> int:
     load_env()
-    # 單一執行者鎖：launchd StartInterval 在 Mac 睡醒補跑時可能與正常排程重疊，兩個行程各發一次同一警報
-    import fcntl
-    lock_fh = open(ROOT / "briefing-out" / ".price-alerts.lock", "w")
-    try:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("another price_alerts run in progress, skip")
-        return 0
     parser = argparse.ArgumentParser(description="自動價格警報 → Telegram")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true", help="跳過盤中時窗 gate")
@@ -357,6 +384,14 @@ def main() -> int:
 
     args = parser.parse_args()
     cmd = args.cmd or "run"
+    if cmd in ("run", "add", "remove"):
+        lock_fh = acquire_lock(wait_s=0 if cmd == "run" else LOCK_WAIT_S)   # 變數要留著：檔案關掉鎖就放了
+        if lock_fh is None:
+            if cmd == "run":
+                print("another price_alerts run in progress, skip")
+                return 0
+            print(f"error: 輪詢佔用鎖超過 {LOCK_WAIT_S} 秒，{cmd} 沒有寫入，請重試", file=sys.stderr)
+            return 1
     if cmd == "run":
         return evaluate(dry_run=args.dry_run, force=args.force)
     if cmd == "list":

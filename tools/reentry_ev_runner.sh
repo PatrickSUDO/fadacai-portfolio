@@ -17,7 +17,7 @@
 #   注意：專案 .claude/settings.json 本來就允許所有 shell 指令，所以這裡擋的是「列名的危險動作」，不是整個 shell。
 #   買單只由早上的 briefing 照 reentry_gate.py live 的輸出掛（T6.5，≤ $3,000）；本腳本與它叫起來的分析都不下單。
 #
-# 一天一次（marker），時窗 ET 16:15–21:00；手動：bash tools/reentry_ev_runner.sh --force
+# 一天一次（marker），時窗 ET 收盤後 15 分鐘–21:00；手動：bash tools/reentry_ev_runner.sh --force
 # REENTRY_EV_ANALYZE=0 → 只跑閘門與送卡，不跑分析。
 set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,7 +37,9 @@ FORCE=false; [[ "${1:-}" == "--force" ]] && FORCE=true
 ET_DATE="$(date +%F)"; ET_HM=$(date +%H%M)
 MARK="$LOG_DIR/cache/reentry-ev-${ET_DATE}.done"
 if [[ "$FORCE" != "true" ]]; then
-  (( 10#$ET_HM < 1615 || 10#$ET_HM > 2100 )) && exit 0
+  read -r WIN_LO _ <<< "$(python3 "$SCRIPT_DIR/exec_gates.py" window close 2>> "$LOG")"      # 半天交易日 13:15 起
+  [[ "${WIN_LO:-none}" == "none" ]] && exit 0
+  (( 10#$ET_HM < 10#$WIN_LO || 10#$ET_HM > 2100 )) && exit 0
   [[ -f "$MARK" ]] && exit 0
 fi
 touch "$MARK"

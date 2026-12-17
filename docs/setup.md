@@ -88,7 +88,7 @@ claude mcp add fmp-mcp --env FMP_API_KEY=xxxx -- node /path/to/fmp-mcp/dist/inde
 | `BRIEFING_MODEL` / `FRIDAY_CODEX` / `RETRY_MAX` 等 | launchd 自動推送行為（headless 模型預設 `sonnet`、重試預設 5） | 見 `.env.example` 註解 |
 | `REPORT_SITE_TOKEN` / `REPORT_SITE_URL` / `REPORTS_REPO_PATH` | 私有 HTML 報告站（Netlify，`generate_html.py --push`；Telegram 訊息末自動附連結） | 自建 private repo + Netlify |
 
-以上**全部選用**——不設也能用所有互動式 slash command，只是少了自動推送、總經快照與三錨點估值快取。自動推送（Telegram + Email + launchd 排程）的完整步驟見 [`briefing-auto-send.md`](briefing-auto-send.md)。
+以上**全部選用**——不設也能用所有互動式 slash command，只是少了自動推送、總經快照與估值快取。自動推送（Telegram + Email + launchd 排程）的完整步驟見 [`briefing-auto-send.md`](briefing-auto-send.md)。
 
 ## 關鍵本地檔案
 

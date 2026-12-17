@@ -28,7 +28,7 @@ v1 覆蓋（A–E 降風險/零風險，無金額上限；F 為唯一新增曝�
 ④硬線：財報 ±48h（A/B/E 不執行；C 選擇權平倉仍執行）、R14 鎖住 R23（C3 裁決）、R8+R23 合計不賣穿 30% runner（C2，guard `sellable_before_floor`）、單一持倉 >10% 不由本工具處理（guard 已報）
 ⑦R28a 買方硬線：輸出 `buy_locked`（R23 觸線區 / 減碼後 30 天內的認列桶名字）；T6.5 對這些名字不得下任何買單
 ⑥現金閘（C6）：輸出 `cash_gate`（可用現金 / SGOV 停泊）；可用 < $3k 且有停泊 → 加一張 SGOV 賣單（T+1），T6.5 新曝險買單延一日
-  ⑦無槓桿硬線（C7，2026-10-13 用戶）：在掛買單合計 + 當日新買單 ≤ 現金 + T+1 SGOV 賣；超出 → 砍新買單、撤系統在掛買單（大者先），用戶單列 🎯；輸出 `leverage_gate`
+  ⑦無槓桿硬線（C7，2026-10-13 用戶）：在掛買單合計 + 當日新買單 ≤ 已到手現金（停泊賣單成交才算，2026-12-17）；超出 → 砍新買單、撤系統在掛買單（大者先），用戶單列 🎯；輸出 `leverage_gate`
 ⑤跨日反轉：讀 briefing-out/cache/crossday-flags.json（crossday_check 若有輸出）→ 命中 ticker 的 A/B 延一日
 
 R23 影子模式（2026-10-30 用戶裁決，R23_MODE="shadow"）：A/B 段 R23 項目照算但 action=SHADOW，--execute 只登 cf-r23-shadow 不下單；
@@ -37,7 +37,9 @@ R23 影子模式（2026-10-30 用戶裁決，R23_MODE="shadow"）：A/B 段 R23 
 複式單仍 Telegram 手掛。結果寫回 plan JSON `executed` + research/auto-exec-log.jsonl；briefing T6.5 讀到 executed 就只回報不重下。
 Usage:
   uv run --directory tools python3 tools/auto_exec.py            # dry-run，寫 plan JSON + 印表
-  uv run --directory tools python3 tools/auto_exec.py --execute  # v1 拒絕
+  AUTO_EXEC_LIVE=1 … auto_exec.py --execute [--preclose]         # 真的下單；持倉與委託簿必須是 20 分鐘內抓的
+  python3 tools/auto_exec.py --reconcile                         # 防守賣單對帳：成交才記減碼、才撤收盤線（不下單；evening_pass 在 guard 之前跑）
+--execute 結束碼：0 正常｜4 有單失敗｜5 資料不是這一輪的，沒下任何單（可重試）｜6 用戶按了暫停
 """
 import json, math, os, re, sys
 from datetime import date, datetime, timedelta
@@ -45,11 +47,16 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import exec_gates as eg  # noqa: E402
+
 STATE = ROOT / "research" / "position-state.json"
 ALERTS = ROOT / "research" / "price-alerts.json"
 FLAGS = ROOT / "research" / "position-flags.json"
 REGISTRY = ROOT / "research" / "order-registry.json"
 EARN = ROOT / "briefing-out" / "cache" / "earnings-dates.json"
+EARN_HIST = ROOT / "briefing-out" / "cache" / "earnings-history.json"
+LEDGER = ROOT / "research" / "trade-ledger.jsonl"
 XDAY = ROOT / "briefing-out" / "cache" / "crossday-flags.json"
 OUT = ROOT / "briefing-out" / "cache" / "auto-exec-plan.json"
 EXECUTE_UNLOCK = date(2026, 9, 15)   # 2026-09-15 用戶提前解鎖（MYRG 手動案：收盤破線到隔日 11:00 ET 才執行太慢）
@@ -64,8 +71,23 @@ def _load(p, default):
         return default
 
 
+def dated_close(symbols: list[str], day: date) -> dict:
+    """指定交易日的收盤（只給 --execute 用）。那一天沒有資料的標的不回傳，絕不拿前一天的頂替
+    （2026-12-17：yfinance 偶爾缺當天那一列，原本會拿昨天的收盤判定今天破線）。"""
+    try:
+        import yfinance as yf
+        px = yf.download(symbols, period="7d", auto_adjust=True, progress=False)["Close"]
+        row = px[[d.date() == day for d in px.index]]
+        if row.empty:
+            return {"error": f"還沒有 {day} 的收盤價"}
+        row = row.iloc[-1]
+        return {"asof": day.isoformat(), **{s: float(row[s]) for s in symbols if s in row and not math.isnan(float(row[s]))}}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)[:160]}
+
+
 def prev_close(symbols: list[str]) -> dict:
-    """前一交易日收盤（R17 只認收盤）。yfinance 失敗 → 回 {}（呼叫端退回 position-state last 並標 ⚠️）。"""
+    """前一交易日收盤（R17 只認收盤），乾跑用。yfinance 失敗 → 回 {}（呼叫端退回 position-state last 並標 ⚠️）。"""
     try:
         import yfinance as yf
         px = yf.download(symbols, period="7d", auto_adjust=True, progress=False)["Close"]
@@ -73,12 +95,10 @@ def prev_close(symbols: list[str]) -> dict:
             px = px.dropna(how="all")
             # 盤中跑（早上 dry-run）時 yfinance 最後一列是今天的未完成 K 棒——那是盤中價不是收盤，丟掉
             # （2026-10-22：GLD/AVGO 盤中價被標成「前收」，dry-run 誤列失守線觸發）
-            from zoneinfo import ZoneInfo
-            now_et = datetime.now(ZoneInfo("America/New_York"))
-            if len(px) > 1 and px.index[-1].date() == now_et.date() and now_et.hour < 16:
+            now_et = eg.now_et()
+            if len(px) > 1 and px.index[-1].date() == now_et.date() and eg.last_closed_session(now_et) != now_et.date():
                 # 同日還見過 yfinance 日線整列缺前一交易日（10/21 缺）→ 丟掉今天會退到前前收。改用 fast_info 的 previousClose
-                prev_day = now_et.date() - timedelta(days=3 if now_et.weekday() == 0 else 1)
-                out = {"asof": prev_day.isoformat(), "asof_intraday_fallback": True}
+                out = {"asof": eg.prev_session(now_et.date()).isoformat(), "asof_intraday_fallback": True}
                 for s in symbols:
                     try:
                         v = yf.Ticker(s).fast_info["previous_close"]
@@ -86,7 +106,7 @@ def prev_close(symbols: list[str]) -> dict:
                             out[s] = float(v)
                     except Exception:  # noqa: BLE001
                         pass
-                if len(out) > 1:
+                if len(out) > 2:
                     return out
                 px = px.iloc[:-1]
             last = px.iloc[-1]
@@ -97,21 +117,32 @@ def prev_close(symbols: list[str]) -> dict:
         return {"error": str(e)}
 
 
-def intraday_last(symbols: list[str]) -> dict:
-    """盤中最新價（--preclose 用；1 分 K 最後一根）。失敗 → 退回 prev_close。"""
+INTRADAY_MAX_AGE_MIN = 20
+
+
+def intraday_last(symbols: list[str], strict: bool = False) -> dict:
+    """盤中最新價（--preclose 用；1 分 K）。strict（下單）：每一檔都要是今天、20 分鐘內的價，不合格的不回傳、也不退回昨收。"""
     try:
         import yfinance as yf
-        px = yf.download(symbols, period="1d", interval="1m", auto_adjust=True, progress=False)["Close"]
-        if hasattr(px, "columns"):
-            px = px.dropna(how="all")
-            last = px.iloc[-1]
-            asof = px.index[-1].to_pydatetime().isoformat(timespec="minutes")
-            out = {"asof": f"intraday {asof}", **{s: float(last[s]) for s in symbols if s in last and not math.isnan(float(last[s]))}}
-            if len(out) > 1:
-                return out
-        return prev_close(symbols)
-    except Exception:  # noqa: BLE001
-        return prev_close(symbols)
+        px = yf.download(symbols, period="1d", interval="1m", auto_adjust=True, progress=False)["Close"].dropna(how="all")
+        idx = px.index.tz_localize("UTC") if px.index.tz is None else px.index
+        now, out, newest = datetime.now(ZoneInfo("UTC")), {}, None
+        for s in symbols:
+            c = px[s].dropna() if s in px else []
+            if not len(c):
+                continue
+            ts = idx[px.index.get_loc(c.index[-1])].to_pydatetime()
+            if strict and not (-2 <= (now - ts).total_seconds() / 60 <= INTRADAY_MAX_AGE_MIN):
+                continue
+            out[s] = float(c.iloc[-1]); newest = max(newest or ts, ts)
+        if out:
+            return {"asof": f"intraday {newest.isoformat(timespec='minutes')}", **out}
+        if strict:
+            return {"error": "沒有 20 分鐘內的盤中價"}
+    except Exception as e:  # noqa: BLE001
+        if strict:
+            return {"error": str(e)[:160]}
+    return prev_close(symbols)
 
 
 WASHOUT_BENCH_DROP = -0.02   # R23 v2（2026-09-29 /trade-review）：基準當日 ≤ −2% 的收盤不開火，等下一個非 washout 收盤再確認
@@ -136,7 +167,7 @@ def ten_day_levels(symbols: list[str]) -> dict:
             return out
         px = px.dropna(how="all")
         now_et = datetime.now(ZoneInfo("America/New_York"))
-        if len(px) > 1 and px.index[-1].date() == now_et.date() and now_et.hour < 16:
+        if len(px) > 1 and px.index[-1].date() == now_et.date() and eg.last_closed_session(now_et) != now_et.date():
             px = px.iloc[:-1]
         for s in symbols:
             if s in px:
@@ -183,13 +214,13 @@ def bench_day_moves(closes: dict, benches: set[str], preclose: bool) -> dict:
     try:
         import yfinance as yf
         asof = closes.get("asof", "")
-        ref = date.fromisoformat(asof) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", asof or "") else date.today()
+        ref = date.fromisoformat(asof) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", asof or "") else eg.now_et().date()
         px = yf.download(sorted(benches), period="10d", auto_adjust=True, progress=False)["Close"]
         if not hasattr(px, "columns"):
             return out
         px = px.dropna(how="all")
         prior = px[[d.date() < ref for d in px.index]]
-        if prior.empty:
+        if prior.empty or prior.index[-1].date() != eg.prev_session(ref):     # 缺前一交易日 → 算出來會是兩天的漲跌，寧可不判
             return out
         for b in benches:
             c, p = closes.get(b), float(prior[b].iloc[-1]) if b in prior else None
@@ -200,12 +231,96 @@ def bench_day_moves(closes: dict, benches: set[str], preclose: bool) -> dict:
     return out
 
 
-def in_earnings_window(sym: str, earn: dict, today: date, hours=48) -> bool:
-    d = (earn.get("tickers") or {}).get(sym, {}).get("next_date")
-    if not d:
-        return False
-    nd = date.fromisoformat(d)
-    return abs((nd - today).days) <= 2
+def in_earnings_window(sym: str, earn: dict, today: date, hist: dict | None = None) -> bool:
+    """財報前後 48 小時（上次、下次都看；2026-12-17 前只看下次，公布後隔天快取換季就失效）。"""
+    return eg.earnings_near(eg.earnings_dates_of(sym, earn, hist), today) is not None
+
+
+def close_line_orders(reg: dict, alert: dict) -> list[tuple[str, dict]]:
+    """這條收盤線這一輪（警報建立之後、還沒結案）送過的賣單。"""
+    return [(oid, o) for oid, o in (reg.get("orders") or {}).items()
+            if o.get("alert_id") == alert.get("id") and not o.get("alert_done")
+            and (o.get("rule_registered_at") or "") >= (alert.get("created") or "")]
+
+
+GONE = "GONE-FILLED-OR-CANCELLED"
+
+
+def reconcile(reg: dict, alerts: list[dict], today: date, ledger_fills: list[dict] | None = None,
+              held: dict | None = None) -> tuple[list[str], list[str]]:
+    """防守賣單以「成交」結案，不是以「送出」結案（2026-12-17）。改 reg（不寫檔），回 (給用戶看的話, 要撤的警報 id)。
+    原本送單當下就撤掉收盤線、記成已減碼；收盤前的 day 單沒成交時，線不見了，帳上卻寫賣掉了。"""
+    msgs, remove = [], []
+    for oid, o in (reg.get("orders") or {}).items():
+        if not o.get("defensive") or o.get("settled"):
+            continue
+        got = eg.filled_shares(o)
+        if str(o.get("state")) == GONE:     # 中間幾天沒抓到委託簿 → 用成交帳、和「送單前持股 − 現在持股」兩邊一起推，取大的
+            if held is None or o.get("held_before") is None:
+                o["unsure"] = True          # 沒有持股可對照 → 不結案；B 段看到會停賣並通知，不猜
+                continue
+            o.pop("unsure", None)
+            since = o.get("rule_registered_at") or "9"
+            led = sum(float(f.get("qty") or 0) for f in ledger_fills or [] if f.get("symbol") == o.get("symbol")
+                      and f.get("side") == "SOLD" and not f.get("is_option") and (f.get("date") or "") >= since)
+            others = {k: eg.filled_shares(x) for k, x in reg["orders"].items() if k != oid and x.get("symbol") == o.get("symbol")
+                      and x.get("transaction") == "S" and x.get("sec_type") == 1 and eg.filled_shares(x) and eg.fill_date(x) >= since}
+            # 成交帳以「日」計，同一天的別張都扣；持股差額從送單那一刻起算，只扣那之後才成交的（同日稍早成交的已經不在 held_before 裡）
+            before = o.get("sells_before") or {}
+            sold = max(led - sum(others.values()),
+                       float(o["held_before"]) - float(held.get(o.get("symbol")) or 0) - sum(max(0.0, v - before.get(k, 0)) for k, v in others.items()))
+            got = max(got, min(max(sold, 0.0), float(o.get("shares") or 0)))
+            o["filled"] = got
+        if got > float(o.get("trim_noted") or 0):
+            _note_defensive_trim(o["symbol"], oid, o.get("rule_ref"), date.fromisoformat(eg.fill_date(o) or today.isoformat()))
+            o["trim_noted"] = got
+            msgs.append(f"已成交：{o['symbol']} 賣 {got:g} 股（防守賣單 {oid}）。")
+        if not eg.is_open(o):
+            o["settled"] = True
+            if got < float(o.get("shares") or 0):
+                msgs.append(f"沒賣完：{o['symbol']} 防守賣單 {oid} 還差 {float(o.get('shares') or 0) - got:g} 股，收盤線還在，仍破線會再掛。")
+    for a in alerts:
+        mine = close_line_orders(reg, a)
+        if mine and sum(eg.filled_shares(o) for _, o in mine) >= float(mine[-1][1].get("alert_target") or 0) > 0:
+            remove.append(a["id"])
+            for _, o in mine:
+                o["alert_done"] = True
+    return msgs, remove
+
+
+def cmd_reconcile() -> int:
+    import subprocess
+    reg = _load(REGISTRY, {})
+    fills = []
+    try:
+        fills = [json.loads(x) for x in LEDGER.read_text().splitlines() if x.strip()]
+    except Exception:  # noqa: BLE001
+        pass
+    held = None
+    if any(o.get("defensive") and not o.get("settled") and o.get("state") == GONE for o in (reg.get("orders") or {}).values()):
+        try:
+            import trade_ledger as tl
+            held = {s: float(x.get("qty") or 0) for s, x in tl.fetch_positions()["equities"].items()}
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] 持倉抓不到，去向不明的賣單先不結案：{e}", file=sys.stderr)
+    msgs, remove = reconcile(reg, (_load(ALERTS, {}) or {}).get("alerts", []), eg.now_et().date(), fills, held)
+    for aid in remove:
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "price_alerts.py"), "remove", "--id", aid], capture_output=True, text=True, timeout=60)
+        if r.returncode:            # 撤不掉就不結案，下一輪再試
+            for o in (reg.get("orders") or {}).values():
+                if o.get("alert_id") == aid:
+                    o.pop("alert_done", None)
+            print(f"[warn] 撤警報失敗 {aid}: {(r.stderr or r.stdout)[-120:]}", file=sys.stderr)
+    if reg.get("orders"):
+        _save_registry(reg)
+    print("\n".join(msgs))
+    return 0
+
+
+def _save_registry(reg):
+    tmp = REGISTRY.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=1))
+    tmp.replace(REGISTRY)
 
 
 def main(argv):
@@ -215,23 +330,39 @@ def main(argv):
     # 安全閘：live 券商持倉抓不到時 guard 退回 FIFO 重建（可能缺舊清倉紀錄、股數失真、冒出殭屍部位如 TMF）。
     # 絕不在 FIFO fallback 狀態上執行真單，dry-run 也標不可靠。
     stale_state = st.get("source") != "firstrade-live"
-    if stale_state and execute:
-        print(f"⛔ position-state source={st.get('source')}（非 firstrade-live）→ 拒絕執行；先修復 Firstrade session 再跑")
-        OUT.write_text(json.dumps({"asof": today.isoformat(), "mode": "aborted", "reason": f"state source={st.get('source')}", "plan": [], "skipped": []}, ensure_ascii=False))
-        return 5
-    alerts = (_load(ALERTS, {}) or {}).get("alerts", [])
-    earn = _load(EARN, {})
     reg = _load(REGISTRY, {})
+
+    def abort(reason: str) -> int:
+        print(f"⛔ {reason} → 拒絕執行")
+        OUT.write_text(json.dumps({"asof": today.isoformat(), "mode": "aborted", "reason": reason, "plan": [], "skipped": []}, ensure_ascii=False))
+        return 5
+
+    if execute:
+        if eg.user_skipped(today.isoformat()):
+            print("⏸ 用戶已按「今天不要跑」→ 不下任何單")
+            OUT.write_text(json.dumps({"asof": today.isoformat(), "mode": "user-skip", "plan": [], "skipped": [], "executed": []}, ensure_ascii=False))
+            return 6
+        if stale_state:
+            return abort(f"持倉不是券商即時資料（{st.get('source')}）")
+        # 2026-12-17：guard 當掉或逾時會留下上一輪的檔案，source 仍寫 live（2026-10-15 發生過）→ 一定要看抓取時間
+        if not eg.fresh(st.get("live_at"), eg.STATE_MAX_AGE_MIN):
+            return abort(f"持倉資料不是這一輪抓的（{st.get('live_at') or '沒有時間'}）")
+        if not eg.fresh(reg.get("snapshot_at"), eg.STATE_MAX_AGE_MIN):
+            return abort(f"委託簿不是這一輪抓的（{reg.get('snapshot_at') or '沒有時間'}）")
+    alerts = (_load(ALERTS, {}) or {}).get("alerts", [])
+    earn, earn_hist = _load(EARN, {}), _load(EARN_HIST, {})
     roster = _load(ROOT / "research" / "roster.json", {})
     xday = _load(XDAY, {})
-    reversed_tks = set(xday.get("tickers", [])) if isinstance(xday, dict) else set()
+    # 只認今天的結果，而且分方向：「昨天說買、今天說賣」延後賣單，「昨天說賣、今天說買」延後買單
+    xday = xday if isinstance(xday, dict) and xday.get("date") == today.isoformat() else {}
+    rev_sell, rev_buy = set(xday.get("to_sell") or []), set(xday.get("to_buy") or [])
     positions = {p["symbol"]: p for p in st.get("positions", [])}
     syms = sorted(set(positions) | {a.get("symbol") for a in alerts if a.get("symbol")} | {"SGOV"} | set(roster.get("benchmark_parking") or ["VOO"]) | set(roster.get("benchmark_slots") or []))
     syms = [s for s in syms if s and not s.startswith("^")]
     r23_benches = {bench_for(s) for s, p in positions.items() if p.get("r23_armed")}
     # B 段收盤線也做 washout 確認（2026-11-11）→ 有在倉收盤線的標的，其基準一併抓
     closeline_benches = {bench_for(a["symbol"]) for a in alerts
-                         if a.get("type") == "price_below" and a.get("status") != "removed" and a.get("symbol") in positions}
+                         if a.get("type") == "price_below" and not eg.alert_dead(a, today.isoformat()) and a.get("symbol") in positions}
     wash_benches = r23_benches | closeline_benches
     syms = sorted(set(syms) | wash_benches)
     # --preclose（2026-09-15 用戶採用）：15:45 ET 用即時價當「準收盤」，線要多破 BUF=0.5% 才算，賣單 day 貼盤當天成交；
@@ -239,7 +370,16 @@ def main(argv):
     preclose = "--preclose" in argv
     BUF = 0.005 if preclose else 0.0
     DUR_SELL = "day" if preclose else "gt90"
-    closes = intraday_last(syms) if preclose else prev_close(syms)
+    if not execute:
+        closes = intraday_last(syms) if preclose else prev_close(syms)
+    else:
+        closes = intraday_last(syms, strict=True) if preclose else dated_close(syms, eg.last_closed_session())
+        # 有收盤線的持倉和它們的基準都要有價；缺 → 這一輪先不做、幾分鐘後重試，到最後一輪才把缺的略過
+        need = closeline_benches | {a["symbol"] for a in alerts if a.get("type") == "price_below" and a.get("mode") == "close_confirm"
+                                    and not eg.alert_dead(a, today.isoformat()) and a.get("symbol") in positions}
+        miss = sorted(need - set(closes))
+        if "error" in closes or (miss and os.environ.get("AUTO_EXEC_LAST_CALL") != "1"):
+            return abort(f"行情還沒到齊（{closes.get('error') or '缺 ' + '、'.join(miss)}）")
     # 盤中 dry-run：持倉的前收以券商收盤欄位為準（yfinance 日線會整列缺前一交易日、fast_info 偏差可達 2%，2026-10-22）
     if not preclose and closes.get("asof_intraday_fallback"):
         for q in st.get("positions", []):
@@ -251,6 +391,8 @@ def main(argv):
     def close_of(s):
         if s in closes:
             return closes[s]
+        if execute:
+            return None          # 下單只用日期對得上的價，不拿持倉檔裡的舊價頂替
         return positions.get(s, {}).get("last")
 
     plan, skipped = [], []
@@ -264,7 +406,7 @@ def main(argv):
     open_bounce = {}   # sym → (oid, order)：在掛的反彈單
     for oid, o in (reg.get("orders") or {}).items():
         if o.get("rule_ref") == "R23-bounce" and o.get("transaction") == "S" \
-                and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")):
+                and eg.is_open(o):
             open_bounce[o.get("symbol")] = (oid, o)
     lv = ten_day_levels(sorted(set(r23_syms) | set(open_bounce)))
     bounce_planned = set()
@@ -280,9 +422,9 @@ def main(argv):
             continue
         if p.get("r14_locked"):
             skip(sym, "R23", "R14 30 天鎖（C3 裁決：鎖住 R23）"); continue
-        if in_earnings_window(sym, earn, today):
+        if in_earnings_window(sym, earn, today, earn_hist):
             skip(sym, "R23", "財報 ±48h（R9）"); continue
-        if sym in reversed_tks:
+        if sym in rev_sell:
             skip(sym, "R23", "T5.5 跨日反轉，延一日"); continue
         # R23 v2 washout 確認（2026-09-29）：觸發收盤當日基準（SMH/SPY）≤ −2% → 這是指數殺盤不是個股弱勢，
         # 不開火；下一個基準 > −2% 的收盤仍破線才賣。抓不到基準價 → 照舊開火（fail-open，線的保護優先）。
@@ -368,10 +510,18 @@ def main(argv):
 
     # ── B. 用戶裁決收盤線 / C. 選擇權管理線 ─────────────────────────────────
     for a in alerts:
-        if a.get("type") != "price_below" or a.get("status") == "removed":
+        if a.get("type") != "price_below":
             continue
         sym, lvl, note, aid = a.get("symbol"), a.get("level"), a.get("note") or "", a.get("id") or ""
         c = close_of(sym)
+        is_line = a.get("mode") == "close_confirm" or ("收盤" in note and ("trim" in aid or "derating" in aid or "減" in note))
+        dead = eg.alert_dead(a, today.isoformat())
+        if dead:                 # 2026-12-17：過期／停用的線不再觸發；還有持倉又真的破線 → 說一聲，不要安靜消失
+            if "過期" in dead and is_line and sym in positions and lvl and c and c < lvl * (1 - BUF):
+                skip(sym, "close-line", f"收盤 {c:.2f} 低於 {lvl}，但這條線 {dead} → 不賣；還要這條線請重設", expired=True, close=c, level=lvl, alert_id=aid)
+            continue
+        if is_line and not c and sym in positions:
+            skip(sym, "close-line", f"沒有這個交易日的價格，收盤線 {lvl} 這一輪沒判定", no_price=True, level=lvl, alert_id=aid); continue
         if not (sym and lvl and c) or c >= lvl * (1 - BUF):
             continue
         if "bcs-exit" in aid or "option" in aid.lower():
@@ -381,13 +531,13 @@ def main(argv):
                          "after": ["register-order --rule options-mgmt", "remove alert"]})
             continue
         # 2026-10-20：失守線警報（mode=close_confirm，id *-exit-close）一律視為用戶收盤線；舊式靠 note 關鍵字的也保留
-        if a.get("mode") == "close_confirm" or ("收盤" in note and ("trim" in aid or "derating" in aid or "減" in note)):
+        if is_line:
             # R23 v3 失守線（`SYM-R23-exit-close`）走同一條路，但規則歸因 R23、只撤自己的反彈單（R8 梯級留著）
             is_r23 = aid.endswith("-R23-exit-close")
             rule_name = "R23-failsafe" if is_r23 else "user-close-line"
-            if in_earnings_window(sym, earn, today):
+            if in_earnings_window(sym, earn, today, earn_hist):
                 skip(sym, "close-line", "財報 ±48h"); continue
-            if sym in reversed_tks:
+            if sym in rev_sell:
                 skip(sym, "close-line", "T5.5 跨日反轉，延一日"); continue
             # washout 確認（2026-11-11 用戶「補上」，同 A 段 R23 v2）：觸發收盤當日基準（SMH/SPY）≤ −2% → 指數殺盤不是個股弱勢，
             # 不賣、在掛單不動；下一個基準 > −2% 的收盤仍破線才賣。抓不到基準價 → 照舊開火（fail-open，線的保護優先）。
@@ -403,9 +553,18 @@ def main(argv):
             qty = int(m.group(1)) if m else (math.floor(p.get("qty", 0) / 3) if "1/3" in note else None)
             if not qty:
                 skip(sym, "close-line", "note 內無股數，需人工"); continue
+            # 這條線先前送過單：目標股數照第一次算的，扣掉已成交的，只補剩下的
+            sent = close_line_orders(reg, a)
+            unsure = [oid for oid, o in sent if o.get("state") == GONE and not o.get("settled")]
+            if unsure:
+                skip(sym, "close-line", f"先前的賣單 {unsure[0]} 查不到有沒有成交 → 不重賣", unsure=True, close=c, level=lvl, alert_id=aid); continue
+            done = sum(eg.filled_shares(o) for _, o in sent)
+            qty = int((float(sent[-1][1].get("alert_target") or 0) if sent else 0) or qty) - int(done)
+            if qty < 1:
+                skip(sym, "close-line", "這條線要賣的股數已全部成交"); continue
             # 兩段式出場（2026-10-20）：失守線成立時，先撤同標的所有在掛賣單（反彈限價那張），再掛貼盤賣，避免兩張賣單同時成交變成放空
             for oid, o in (reg.get("orders") or {}).items():
-                if o.get("symbol") == sym and o.get("transaction") == "S" and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")):
+                if o.get("symbol") == sym and o.get("transaction") == "S" and eg.is_open(o):
                     if (o.get("rule_ref") or "").startswith("user-close-line"):
                         continue   # 已經是失守線賣單（例：手動補單 10/23 GLD/AVGO）→ 不撤；下面的 SELL 會被「已在券商同規則同向」去重
                     if is_r23 and o.get("rule_ref") != "R23-bounce":
@@ -418,16 +577,19 @@ def main(argv):
             qty = max(0, min(qty, held - floor_keep))
             if qty <= 0:
                 skip(sym, "close-line", f"持有 {held} 股 ≤ 保留 {floor_keep} 股（反彈單已成交或已減完）→ 不賣，警報可撤"); continue
-            plan.append({"rule": rule_name, "symbol": sym, "action": "SELL", "qty": qty, "alert_id": aid,
+            plan.append({"rule": rule_name, "symbol": sym, "action": "SELL", "qty": qty, "alert_id": aid, "alert_target": done + qty, "keep": floor_keep,
                          "order": {"type": "limit", "limit": round(c * 0.997, 2), "duration": DUR_SELL},
                          "basis": f"前收 {c:.2f} < {'R23 失守線' if is_r23 else '裁決線'} {lvl}（{aid}）" + wash_note, "note": note[:160],
                          "after": ["snapshot-orders", f"register-order --rule {rule_name}", "resolve-flag trimmed", "remove/keep alert per note"]})
 
     # ── D. R24 現金停泊 ───────────────────────────────────────────────────
     cash = float(st.get("cash") or 0)
-    pending_buys = sum((o.get("shares", 0) or 0) * (o.get("limit_price", 0) or 0)
-                       for o in (reg.get("orders") or {}).values()
-                       if o.get("state") == "ORDER-SUBMITTED" and o.get("transaction") == "B" and o.get("sec_type") == 1)
+    # 2026-12-17：已送出但券商還沒回「已受理」的、部分成交剩下的也要算；市價單沒有限價，用現價估
+    def order_usd(o):
+        return eg.remaining(o) * float(o.get("limit_price") or close_of(o.get("symbol")) or positions.get(o.get("symbol"), {}).get("last") or 0)
+
+    pending_buys = sum(order_usd(o) for o in (reg.get("orders") or {}).values()
+                       if eg.is_open(o) and o.get("transaction") == "B" and o.get("sec_type") == 1)
     total = float(st.get("total_account_value") or 0)
     buffer = max(BUFFER_PCT * total, RESERVE_USD)
     idle = cash - pending_buys - buffer
@@ -460,22 +622,52 @@ def main(argv):
     # R33：基準停泊（VOO）與 R36 替代格也可解泊（T+1）；解泊順序 VOO/替代格 → SGOV（SGOV 是 $8k 緩衝，最後動）
     park_syms = list(roster.get("benchmark_parking") or []) + list(roster.get("benchmark_slots") or [])
     parked_bench = sum(float(positions[x].get("qty") or 0) * float(close_of(x) or positions[x].get("last") or 0) for x in park_syms if x in positions)
-    unpark_sym = next((x for x in park_syms if x in positions and float(positions[x].get("qty") or 0) * float(close_of(x) or 0) >= 500), "SGOV")
-    unpark_px = (close_of(unpark_sym) or (100.5 if unpark_sym == "SGOV" else 0))
-    unpark_val = parked_bench if unpark_sym != "SGOV" else parked
-    # 在掛的現金等價賣單（SGOV 解泊，T+1）視為即將到位的現金，避免重複出解泊單
-    pending_ce_sells = sum((o.get('shares', 0) or 0) * (o.get('limit_price', 0) or 0)
-                           for o in (reg.get('orders') or {}).values()
-                           if o.get('state') == 'ORDER-SUBMITTED' and o.get('transaction') == 'S' and o.get('symbol') in set(['SGOV', 'BIL'] + park_syms))
-    cash_available = cash - pending_buys + pending_ce_sells
+    sellable = {}          # 停泊標的 → 還能賣的整股（扣掉已在掛的賣單）
+    for x in [*park_syms, "SGOV"]:
+        held_x = float(positions[x].get("qty") or 0) if x in positions else (parked / sgov_px if x == "SGOV" and sgov_px else 0)
+        resting = sum(eg.remaining(o) for o in (reg.get("orders") or {}).values() if o.get("symbol") == x and o.get("transaction") == "S" and eg.is_open(o))
+        sellable[x] = max(0, math.floor(held_x - resting + 1e-9))
+
+    def unpark_orders(need_usd: float, why: str) -> list[dict]:
+        """依序（VOO → 替代格 → SGOV）湊到 need_usd；每一檔最多賣手上的整股（2026-12-17：原本拿全部停泊市值去除一檔的價格）。"""
+        out_ = []
+        for x, cap in sellable.items():
+            px = close_of(x) or (100.5 if x == "SGOV" and not execute else 0)
+            n = min(cap, math.ceil(need_usd / px)) if px and need_usd > 0 else 0
+            if n < 1 or any(p.get("rule") == "R24-unpark" and p["symbol"] == x for p in plan):
+                continue
+            out_.append({"rule": "R24-unpark", "symbol": x, "action": "SELL", "qty": n,
+                         "order": {"type": "limit", "limit": round(px * 0.998, 2), "duration": "day"},
+                         "basis": why, "after": ["register-order --rule R24"]})
+            need_usd -= n * px
+        return out_
+
+    # 在掛的停泊賣單：已經在湊錢，不重複出解泊單；但要「成交」才算錢，不能先拿去買（2026-12-17）
+    pending_ce_sells = sum(order_usd(o) for o in (reg.get("orders") or {}).values()
+                           if eg.is_open(o) and o.get("transaction") == "S" and o.get("symbol") in set(["SGOV", "BIL"] + park_syms))
+    cash_available = cash - pending_buys
     # ── F. R30 加碼候選（買強，2026-09-14）：回檔 SMA20 限價 GTC 10 日；候選消失 → 撤掛 R30 單 ─────
     r30_syms = set()
+    for b in st.get("add_blocked") or []:
+        r30_syms.add(b["symbol"])          # 只是資料不夠新：不加碼，也不撤已在掛的
+        skip(b["symbol"], "R30", f"{b['why']} → 不加碼")
+    fills_14d = set()
+    try:
+        cut14 = (today - timedelta(days=14)).isoformat()
+        for line in LEDGER.read_text().splitlines():
+            f = json.loads(line) if line.strip() else {}
+            if f.get("side") == "BOUGHT" and not f.get("is_option") and (f.get("date") or "") >= cut14:
+                fills_14d.add((f["symbol"], f["date"]))
+    except Exception as e:  # noqa: BLE001
+        print(f"[warn] 成交帳讀不到，R30 冷卻只看委託簿：{e}", file=sys.stderr)
     for c in st.get("add_candidates", []) or []:
         sym = c["symbol"]
         r30_syms.add(sym)
-        if sym in reversed_tks:
+        if sym in rev_buy:
             skip(sym, "R30", "T5.5 跨日反轉，延一日"); continue
         # 10/12 LITE 案：SGOV 只剩 $8 零股也算「有停泊」→ 放行 $2,968 買單、實際靠融資；改看停泊能否補足缺口
+        if execute and not close_of(sym):
+            skip(sym, "R30", "沒有這個交易日的價格"); continue
         if cash_available + parked + parked_bench < min(c["room_usd"], 3_000):
             skip(sym, "R30", f"可用現金 {cash_available:,.0f} + SGOV 停泊 {parked:,.0f} < 額度 {min(c['room_usd'], 3_000):,.0f}"); continue
         # 兩分支（R20 對稱）：走強分支 = 前收 ≥ 20 日高（突破確認）→ 當日 day 單貼盤接一半額度；否則回檔分支 = SMA20 限價 GTC
@@ -502,13 +694,15 @@ def main(argv):
             skip(sym, "R30", "額度不足 1 股"); continue
         existing = [oid for oid, o in (reg.get("orders") or {}).items()
                     if o.get("symbol") == sym and o.get("rule_ref") == "R30" and o.get("transaction") == "B"
-                    and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED"))]
+                    and eg.is_open(o)]
         if existing:
             skip(sym, "R30", f"已有 R30 在掛買單 {existing}"); continue
         # 冷卻：同標的 14 日曆日內有任何買進成交（R30 或用戶手動皆算）→ 不再加（TWLO 9/15 R30 成交、AMD 9/15 用戶手買 6 股，當晚都不能再疊）
-        recent_fill = [oid for oid, o in (reg.get("orders") or {}).items()
-                       if o.get("symbol") == sym and o.get("transaction") == "B" and "FILLED" in str(o.get("state", ""))
-                       and (o.get("updated") or o.get("rule_registered_at") or o.get("first_seen") or "")[:10] >= (today - timedelta(days=14)).isoformat()]
+        # 2026-12-17：看「成交日」（成交帳＋委託簿的成交股數），不看掛單日；撤掉的單不算買過
+        recent_fill = sorted({d for s_, d in fills_14d if s_ == sym}
+                             | {eg.fill_date(o) for o in (reg.get("orders") or {}).values()
+                                if o.get("symbol") == sym and o.get("transaction") == "B" and eg.filled_shares(o) > 0
+                                and eg.fill_date(o) >= (today - timedelta(days=14)).isoformat()})
         if recent_fill:
             skip(sym, "R30", f"14 日內已有買進成交 {recent_fill}，冷卻中（一次一梯，不疊）"); continue
         if not breakout and below20:
@@ -524,7 +718,7 @@ def main(argv):
                      "after": ["register-order --rule R30", "shadow record --kind cf-r30-add --correct-if over", "thesis 留痕（+30d 驗）"]})
     for oid, o in (reg.get("orders") or {}).items():
         if o.get("rule_ref") == "R30" and o.get("transaction") == "B" and o.get("symbol") not in r30_syms \
-                and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")):
+                and eg.is_open(o):
             plan.append({"rule": "R30-cancel", "symbol": o["symbol"], "action": "CANCEL", "qty": o.get("shares"),
                          "order": {"id": oid}, "basis": "R30 條件已不成立（revision 轉弱 / 跌破 SMA50 / 進 R28a 鎖 / 財報窗）→ 撤回檔買單", "after": []})
 
@@ -543,7 +737,7 @@ def main(argv):
                 if need_usd < 300 or not c:
                     continue
                 if any(o.get("symbol") == p["symbol"] and o.get("rule_ref") == "R25" and o.get("transaction") == "B"
-                       and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")) for o in (reg.get("orders") or {}).values()):
+                       and eg.is_open(o) for o in (reg.get("orders") or {}).values()):
                     skip(p["symbol"], "R25", "已有 R25 在掛買單"); continue
                 q1 = math.floor(need_usd * 0.5 / c); q2 = math.floor(need_usd * 0.5 / (c * 0.955))
                 if q1 >= 1:
@@ -573,8 +767,8 @@ def main(argv):
     # ── H. 陳舊自動賣單：R23 / user-close-line / R25 的在掛賣單若非今日掛且仍未成交 → 撤（隔晚依新收盤重算重掛）──
     for oid, o in (reg.get("orders") or {}).items():
         rr = o.get("rule_ref") or ""
-        if ((o.get("transaction") == "S" and rr.split("-")[0] in ("R23", "user", "R25") and rr != "R23-bounce") or (o.get("transaction") == "B" and rr == "R24")) \
-                and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")) \
+        if ((o.get("transaction") == "S" and (rr.split("-")[0] in ("R23", "R25") or rr.startswith("user-close-line")) and rr != "R23-bounce") or (o.get("transaction") == "B" and rr == "R24")) \
+                and eg.is_open(o) \
                 and (o.get("rule_registered_at") or o.get("first_seen") or "") < (today - timedelta(days=1)).isoformat():
             plan.append({"rule": f"{rr}-cancel", "symbol": o["symbol"], "action": "CANCEL", "qty": o.get("shares"),
                          "order": {"id": oid}, "basis": f"自動賣單 {oid}（{rr}）掛超過一個交易日未成交 → 撤，今晚依新收盤重算", "after": []})
@@ -585,7 +779,9 @@ def main(argv):
     prio = {"user-close-line": 3, "R23-failsafe": 3, "R23-30": 2, "R23-20": 1}
     for p in plan:
         # 分批梯（*-ladder）是刻意的第二張單，不與第一批合併
-        key = (p["symbol"], p["action"], "ladder" if str(p.get("rule", "")).endswith("-ladder") else "")
+        # 撤單以單號去重（2026-12-17：原本同一檔兩張撤單被併成一張，漏撤的那張會跟新賣單一起成交）
+        key = (("CANCEL", (p.get("order") or {}).get("id")) if p["action"] == "CANCEL"
+               else (p["symbol"], p["action"], "ladder" if str(p.get("rule", "")).endswith("-ladder") else ""))
         if key not in seen:
             seen[key] = len(merged); merged.append(dict(p)); continue
         i = seen[key]; cur = merged[i]
@@ -599,7 +795,7 @@ def main(argv):
     open_by_key = {}
     cancel_ids = {(p.get("order") or {}).get("id") for p in plan if p.get("action") == "CANCEL"}   # 本輪要撤的單不算「已在掛」（反彈單撤換 / 失守線先撤反彈單）
     for oid, o in (reg.get("orders") or {}).items():
-        if oid not in cancel_ids and str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")):
+        if oid not in cancel_ids and eg.is_open(o):
             open_by_key.setdefault((o.get("symbol"), o.get("transaction"), (o.get("rule_ref") or "").split("-")[0]), []).append(oid)
     kept = []
     for p in plan:
@@ -617,22 +813,19 @@ def main(argv):
 
     # C6：T6.5 新增曝險買單的現金可用性（現金停在 SGOV 時要先賣，T+1 才能用）
     r30_notional = sum(p["qty"] * p["order"]["limit"] for p in plan if p.get("rule") == "R30-add")
-    if r30_notional and cash_available < r30_notional and unpark_px and unpark_val >= unpark_px:  # 不足一股的零股賣不出去
-        plan.append({"rule": "R24-unpark", "symbol": unpark_sym, "action": "SELL",
-                     "qty": math.ceil(min(unpark_val, r30_notional - cash_available) / unpark_px),
-                     "order": {"type": "limit", "limit": round(unpark_px * 0.998, 2), "duration": "day"},
-                     "basis": f"R30 買單合計 {r30_notional:,.0f} > 可用現金 {cash_available:,.0f}，SGOV 停泊 {parked:,.0f} → 先解泊（C6，T+1）", "after": ["register-order --rule R24"]})
-        # C6「買單延一日」原本只寫在說明裡、execute 照掛 → 這裡真的把 R30 買單移出 plan，解泊交割後隔日再排
+    if r30_notional and cash_available < r30_notional and (any(sellable.values()) or pending_ce_sells):
+        short = r30_notional - cash_available
+        plan += unpark_orders(short - pending_ce_sells, f"R30 買單合計 {r30_notional:,.0f} > 可用現金 {cash_available:,.0f}"
+                              + (f"（已在掛停泊賣單 {pending_ce_sells:,.0f}）" if pending_ce_sells else "") + " → 先解泊（C6，T+1）")
+        # C6「買單延一日」原本只寫在說明裡、execute 照掛 → 這裡真的把 R30 買單移出 plan，解泊成交後隔日再排
         for p in [p for p in plan if p.get("rule") == "R30-add"]:
             plan.remove(p)
-            skip(p["symbol"], "R30", f"C6 現金未到位（可用 {cash_available:,.0f}），今日先解泊 SGOV、買單延一日")
-    cash_gate = {"cash_available": round(cash_available, 2), "parked_sgov": round(parked, 2), "parked_bench": round(parked_bench, 2), "unpark_sym": unpark_sym,
+            skip(p["symbol"], "R30", f"C6 現金未到位（可用 {cash_available:,.0f}），先解泊、買單延一日")
+    cash_gate = {"cash_available": round(cash_available, 2), "parked_sgov": round(parked, 2), "parked_bench": round(parked_bench, 2), "pending_ce_sells": round(pending_ce_sells, 2),
                  "rule": "新倉/加碼買單金額 ≤ cash_available 才可當日執行；不足且 parked_sgov > 0 → 今日先掛 SGOV 賣（T+1），買單延一日；兩者皆無 → 列 🎯 待辦不下單"}
-    if cash_available < 3_000 and unpark_px and unpark_val >= unpark_px and not any(p.get("rule") == "R24-unpark" for p in plan):
-        plan.append({"rule": "R24-unpark", "symbol": unpark_sym, "action": "SELL", "qty": math.ceil(min(unpark_val, 3_000 - cash_available) / unpark_px),
-                     "order": {"type": "limit", "limit": round(unpark_px * 0.998, 2), "duration": "day"},
-                     "basis": f"可用現金 {cash_available:,.0f} < $3k 新曝險上限，SGOV 停泊 {parked:,.0f} → 先解泊（C6，T+1）",
-                     "after": ["register-order --rule R24"]})
+    if cash_available + pending_ce_sells < 3_000 and not any(p.get("rule") == "R24-unpark" for p in plan):
+        plan += unpark_orders(3_000 - cash_available - pending_ce_sells,
+                              f"可用現金 {cash_available:,.0f} < $3k 新曝險上限，停泊 {parked + parked_bench:,.0f} → 先解泊（C6，T+1）")
 
     # ── C7 無槓桿硬線（2026-10-13 用戶：「為啥要融資我又不想開槓桿」）──────────────────────────────
     # Firstrade 是融資帳戶：買單成交時現金不足，券商自動借、不會問。所以要守的不是「單張買單 ≤ 現金」，
@@ -643,7 +836,13 @@ def main(argv):
     def _notional(x):
         return (x.get("qty") or 0) * ((x.get("order") or {}).get("limit") or 0)
 
-    headroom = cash + pending_ce_sells - pending_buys
+    # 新買單只看已到手的現金；停泊賣單成交前不算（成交後 cash 自然變多）。要不要撤既有買單才把在途賣單算進來，避免來回撤掛
+    headroom = cash - pending_buys
+    emb = st.get("embedded_leverage") or {}
+    if emb.get("breach"):              # 2026-12-17：guard 說「不新增曝險」，執行層原本沒讀
+        for x in [x for x in plan if x.get("action") == "BUY" and x.get("symbol") not in ("SGOV", "BIL")]:
+            plan.remove(x)
+            skip(x["symbol"], x["rule"], f"C7 內嵌槓桿 {emb.get('ratio')} > {emb.get('cap')} → 不新增曝險")
     lev = {"cash": round(cash, 2), "pending_ce_sells": round(pending_ce_sells, 2), "resting_buys": round(pending_buys, 2),
            "headroom_before": round(headroom, 2), "dropped_new": [], "cancel_resting": [], "user_resting_over": []}
     new_buys = sorted([x for x in plan if x.get("action") == "BUY" and x.get("symbol") not in ("SGOV", "BIL")], key=_notional, reverse=True)
@@ -652,30 +851,30 @@ def main(argv):
         plan.remove(x)
         lev["dropped_new"].append({"symbol": x["symbol"], "rule": x["rule"], "usd": round(_notional(x))})
         skip(x["symbol"], x["rule"], f"C7 無槓桿：新買單合計 > 可用現金 {max(headroom, 0):,.0f}（在掛買單已佔 {pending_buys:,.0f}）")
-    if headroom < 0:
+    if headroom + pending_ce_sells < 0:
         resting = [(oid, o) for oid, o in (reg.get("orders") or {}).items()
-                   if o.get("state") == "ORDER-SUBMITTED" and o.get("transaction") == "B" and o.get("sec_type") == 1
+                   if eg.is_open(o) and o.get("transaction") == "B" and o.get("sec_type") == 1
                    and o.get("symbol") not in ("SGOV", "BIL")]
         is_sys = lambda o: (o.get("rule_ref") or "").split("-")[0] in LEV_SYSTEM_RULES  # noqa: E731
         sys_rest = sorted([t for t in resting if is_sys(t[1])],
-                          key=lambda t: (t[1].get("shares") or 0) * (t[1].get("limit_price") or 0), reverse=True)
+                          key=lambda t: order_usd(t[1]), reverse=True)
         already = {x["order"]["id"] for x in plan if x.get("action") == "CANCEL"}
-        deficit = -headroom
+        deficit = -(headroom + pending_ce_sells)
         for oid, o in sys_rest:
             if deficit <= 0:
                 break
-            usd = (o.get("shares") or 0) * (o.get("limit_price") or 0)
+            usd = order_usd(o)
             if oid not in already:
                 plan.append({"rule": "C7-cancel", "symbol": o["symbol"], "action": "CANCEL", "qty": o.get("shares"), "order": {"id": oid},
                              "basis": f"無槓桿硬線：在掛買單 {pending_buys:,.0f} > 現金 {cash + pending_ce_sells:,.0f}（缺 {deficit:,.0f}）→ 撤 {o.get('rule_ref')} 買單 ${usd:,.0f}", "after": []})
                 lev["cancel_resting"].append({"id": oid, "symbol": o["symbol"], "rule": o.get("rule_ref"), "usd": round(usd)})
             deficit -= usd
         if deficit > 0:
-            lev["user_resting_over"] = [{"id": oid, "symbol": o["symbol"], "usd": round((o.get("shares") or 0) * (o.get("limit_price") or 0))}
+            lev["user_resting_over"] = [{"id": oid, "symbol": o["symbol"], "usd": round(order_usd(o))}
                                         for oid, o in resting if not is_sys(o)]
             lev["todo"] = f"🎯 系統買單撤完仍超過現金 {deficit:,.0f}：用戶自掛買單若全部成交會動用融資，請自行撤或縮"
     lev["headroom_after"] = round(headroom + sum(c["usd"] for c in lev["cancel_resting"]), 2)
-    lev["rule"] = "在掛買單合計 + 當日新買單 ≤ 現金 + T+1 到位 SGOV 賣；永不借券商的錢"
+    lev["rule"] = "在掛買單合計 + 當日新買單 ≤ 已到手現金（停泊賣單成交才算）；永不借券商的錢"
 
     # R23 影子模式：所有 R23-* 項目（含兩段式撤單/警報清理/失守線）轉 SHADOW——execute 只登影子不碰券商
     if R23_MODE == "shadow":
@@ -709,13 +908,15 @@ def main(argv):
         if os.environ.get("AUTO_EXEC_LIVE") != "1":
             print("⛔ --execute 需要環境變數 AUTO_EXEC_LIVE=1（evening_pass.sh 會設；手動跑要明示）")
             return 3
-        executed = execute_plan(plan, reg, today)
+        executed = execute_plan(plan, reg, today, preclose=preclose)
         out["executed"] = executed
         OUT.write_text(json.dumps(out, ensure_ascii=False, indent=2))
         with open(ROOT / "research" / "auto-exec-log.jsonl", "a") as fh:
             for e in executed:
                 fh.write(json.dumps({"date": today.isoformat(), **e}, ensure_ascii=False) + "\n")
-        return 0 if all(e.get("status") in ("placed", "cancelled", "cancel_failed", "skipped", "alert_removed", "shadow_recorded", "shadow_noop") for e in executed) else 4
+        if any(e.get("status") == "user_skip" for e in executed):
+            return 6
+        return 0 if all(e.get("status") in ("placed", "cancelled", "cancel_moot", "skipped", "alert_removed", "shadow_recorded", "shadow_noop") for e in executed) else 4
     return 0
 
 
@@ -733,6 +934,27 @@ def _ft_cancel(order_id):
     return tl._ft_call(f"print(m.cancel_order({order_id!r}))")
 
 
+def _live_book(sym: str) -> tuple[float, dict]:
+    """下賣單前向券商現查：(持有股數, {單號: 這一檔的賣單，含已成交已撤的})。抓不到就丟例外 → 這張不下。"""
+    import trade_ledger as tl
+    payload = tl.fetch_orders()
+    if not isinstance(payload.get("items"), list):
+        raise RuntimeError(f"委託簿抓取失敗：{str(payload)[:120]}")
+    today = eg.now_et().date().isoformat()
+    sells = {oid: o for oid, o in tl.parse_orders(payload, today).items()
+             if o["symbol"] == sym and o["transaction"] == "S" and o.get("sec_type") in (1, None)}
+    return float((tl.fetch_positions()["equities"].get(sym) or {}).get("qty") or 0), sells
+
+
+def _order_now(oid: str) -> dict:
+    """單一委託的最新狀態；查不到回 {}。"""
+    import trade_ledger as tl
+    try:
+        return tl.parse_orders(tl.fetch_orders(), eg.now_et().date().isoformat()).get(oid) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _note_defensive_trim(sym, order_id, rule, today, action="trimmed"):
     """在該標的的 open 旗標 history 追加 action=trimmed（無旗標則建一個 r23-auto，deadline +21d）。
     R23 v3 反彈單只記 action=bounce_pending：guard 的峰值重置 / R28a 買方鎖只認 trimmed 與實際成交，掛單不算減碼。"""
@@ -748,21 +970,24 @@ def _note_defensive_trim(sym, order_id, rule, today, action="trimmed"):
             f = next((x for x in d["flags"] if x.get("ticker") == sym and x.get("status") in ("open", "forced")), None)
         if f is not None:
             f.setdefault("history", []).append({"date": today.isoformat(), "event": "auto_exec_trim" if action == "trimmed" else "auto_exec_bounce", "action": action,
-                                                "note": f"{rule} {order_id}（day/gt90 限價，成交以 trade-ledger 為準）"})
+                                                "note": f"{rule} {order_id}" + ("（券商已確認成交）" if action == "trimmed" else "（已掛單，未成交）")})
             FLAGS.write_text(json.dumps(d, ensure_ascii=False, indent=2))
     except Exception:  # noqa: BLE001
         pass
 
 
-def execute_plan(plan, reg, today):
+def execute_plan(plan, reg, today, preclose=False):
     import subprocess
     results = []
     open_same = {}
     for oid, o in (reg.get("orders") or {}).items():
-        if str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")):
+        if eg.is_open(o):
             open_same.setdefault((o.get("symbol"), o.get("transaction")), []).append((oid, o.get("rule_ref")))
+    planned = {oid: eg.filled_shares(o) for oid, o in (reg.get("orders") or {}).items()}     # 排計畫時各單已成交幾股
     cancelled_now = set()  # 10/20 SNPS：本輪剛撤的反彈單仍在 registry 標 SUBMITTED，被去重當成「已有同向單」而跳過失守賣單
-    for p in plan:
+    not_cancelled = set()      # 撤單沒確認成功的標的 → 同一檔的新賣單這一輪不送（2026-12-17：原本照送，兩張一起成交會超賣）
+    first = {"CANCEL": 0, "SELL": 1}
+    for p in sorted(plan, key=lambda p: first.get(p.get("action"), 2)):
         rule, sym, act = p.get("rule"), p.get("symbol"), p.get("action")
         rec = {"rule": rule, "symbol": sym, "action": act, "qty": p.get("qty"), "limit": (p.get("order") or {}).get("limit")}
         try:
@@ -776,12 +1001,26 @@ def execute_plan(plan, reg, today):
                 else:
                     rec.update(status="shadow_noop", shadow_of=p.get("shadow_of"))
                 results.append(rec); continue
+            # 每次要動券商之前都再看一次暫停檔（2026-12-17：原本只在開頭看，guard 跑的幾分鐘內按「今天不要跑」擋不住）
+            if act in ("CANCEL", "BUY", "SELL") and eg.user_skipped(today.isoformat()):
+                rec.update(status="user_skip", why="用戶按了「今天不要跑」"); results.append(rec); continue
+            if preclose and act in ("CANCEL", "BUY", "SELL"):      # 前面跑太久、已經收盤 → day 單會變成明天的單，留給收盤後那輪
+                end = eg.session_close(today)
+                if end is None or eg.now_et() >= end:
+                    rec.update(status="skipped", why="已收盤，留給收盤後那一輪"); results.append(rec); continue
             if act == "CANCEL":
                 r = _ft_cancel(p["order"]["id"])
                 # 9/28 LITE：單已成交，券商回 400，log 仍記 cancelled → 對照時看起來像撤了一張成交單
                 ok = not isinstance(r, dict) or r.get("statusCode", 200) == 200
-                rec.update(status="cancelled" if ok else "cancel_failed", broker=r)
-                if ok:
+                ok = ok and not (isinstance(r, dict) and r.get("error"))
+                status = "cancelled"
+                if not ok:             # 撤不掉多半是剛成交或早就不在了；查一次實際狀態再決定
+                    now_o = _order_now(p["order"]["id"])
+                    status = "cancel_moot" if now_o and not eg.is_open(now_o) else "cancel_failed"
+                rec.update(status=status, broker=r)
+                if status == "cancel_failed":
+                    not_cancelled.add(sym)
+                else:
                     cancelled_now.add(p["order"]["id"])
             elif act == "REMOVE_ALERT" and p.get("alert_id"):
                 r = subprocess.run([sys.executable, str(ROOT / "tools" / "price_alerts.py"), "remove", "--id", p["alert_id"]],
@@ -795,16 +1034,52 @@ def execute_plan(plan, reg, today):
                 dup_today = [oid for oid, o in (reg.get("orders") or {}).items()
                              if o.get("symbol") == sym and o.get("transaction") == side
                              and (o.get("first_seen") or o.get("updated") or "")[:10] == today.isoformat()
-                             and ("FILLED" in str(o.get("state", "")) or str(o.get("state", "")).startswith(("ORDER-SUBMITTED", "ORDER-REQUESTED")))]
+                             and ("FILLED" in str(o.get("state", "")) or eg.is_open(o))]
                 dup = [o for o in dup if o not in cancelled_now]
                 dup_today = [o for o in dup_today if o not in cancelled_now]
                 if dup or dup_today:
                     rec.update(status="skipped", why=f"今天已有同向單 {dup or dup_today}，不重掛"); results.append(rec); continue
+                if act == "SELL":
+                    if sym in not_cancelled:
+                        rec.update(status="error", error="舊賣單沒撤成功，怕兩張一起成交，這張先不送；下一輪會再試"); results.append(rec); continue
+                    # 股數以券商此刻的持股與在掛賣單為準：計畫是幾分鐘前算的，中間可能成交、或你在手機上賣過
+                    import time
+                    for attempt in range(3):
+                        held, book = _live_book(sym)
+                        resting = {k: o for k, o in book.items() if eg.is_open(o)}
+                        if not (set(resting) & cancelled_now):
+                            break
+                        time.sleep(3)
+                    else:
+                        rec.update(status="error", error="券商還顯示舊賣單在掛，這張先不送；下一輪會再試"); results.append(rec); continue
+                    lost = [k for k in cancelled_now if (reg["orders"].get(k) or {}).get("symbol") == sym
+                            and (reg["orders"].get(k) or {}).get("transaction") == "S" and k not in book]
+                    if lost:
+                        rec.update(status="error", error=f"剛撤的舊單 {lost[0]} 查不到最後成交幾股，這張先不送；下一輪會再試"); results.append(rec); continue
+                    # 排計畫到現在之間新成交的股數 → 從這張扣掉（撤單當下舊單剛好成交，照原股數再賣就賣過頭）
+                    new = {k: eg.filled_shares(o) - planned.get(k, 0) for k, o in book.items() if eg.filled_shares(o) > planned.get(k, 0)}
+                    if new:
+                        same_line = sum(v for k, v in new.items() if p.get("alert_id") and (reg["orders"].get(k) or {}).get("alert_id") == p["alert_id"])
+                        q2 = int(p["qty"] - sum(new.values()))
+                        if q2 < 1:
+                            rec.update(status="skipped", why=f"舊單剛成交 {sum(new.values()):g} 股，不用再賣"); results.append(rec); continue
+                        p = {**p, "qty": q2, **({"alert_target": float(p["alert_target"]) - (sum(new.values()) - same_line)} if p.get("alert_target") else {})}
+                        rec.update(qty=q2, capped=True)
+                    room = math.floor(held - float(p.get("keep") or 0) - sum(eg.remaining(o) for o in resting.values()) + 1e-9)
+                    if room < p["qty"]:
+                        if room < 1:
+                            rec.update(status="skipped", why=f"持有 {held:g} 股、已有賣單在掛，沒有可再賣的股數"); results.append(rec); continue
+                        # 目標只因「手上沒那麼多股」才調低；被別張在掛賣單佔住的，目標不變、之後補（否則那張撤掉後線已經不見）
+                        short = max(0, p["qty"] - max(0, math.floor(held - float(p.get("keep") or 0) + 1e-9)))
+                        p = {**p, "qty": room, **({"alert_target": float(p["alert_target"]) - short} if p.get("alert_target") else {})}
+                        rec.update(qty=room, capped=True)
+                    if eg.user_skipped(today.isoformat()):
+                        rec.update(status="user_skip", why="用戶按了「今天不要跑」"); results.append(rec); continue
                 dur = "day" if (p.get("order") or {}).get("duration") == "day" else "gt90"
                 r = _ft_stock_order(sym, act.lower(), p["qty"], p["order"]["limit"], dur)
                 res = r.get("result") or r
                 oid = res.get("order_id") if isinstance(res, dict) else None
-                if not oid:
+                if not oid or any(k in str(res.get("state") or "").upper() for k in ("REJECT", "CANCEL")):
                     rec.update(status="error", broker=r); results.append(rec); continue
                 is_bounce = (p.get("order") or {}).get("stage") == "bounce"
                 rec.update(status="placed", order_id=oid, state=res.get("state"), duration=dur)
@@ -816,23 +1091,21 @@ def execute_plan(plan, reg, today):
                 reg.setdefault("orders", {})[oid] = {"symbol": sym, "transaction": side, "shares": p["qty"], "limit_price": p["order"]["limit"],
                                                      "state": "ORDER-REQUESTED", "first_seen": today.isoformat(), "rule_ref": ("R23-bounce" if is_bounce else base_rule),
                                                      "sec_type": 1, "rule_registered_at": today.isoformat()}
+                if base_rule in ("R23", "user-close-line") and not is_bounce:      # 成交才算減碼、才撤線：交給下一輪開頭的 reconcile
+                    reg["orders"][oid].update(defensive=True, held_before=held, sells_before={k: eg.filled_shares(o) for k, o in book.items() if eg.filled_shares(o)}, **({"alert_id": p["alert_id"], "alert_target": p.get("alert_target") or p["qty"]} if p.get("alert_id") else {}))
                 try:
-                    REGISTRY.write_text(json.dumps(reg, ensure_ascii=False, indent=1))
+                    _save_registry(reg)
                 except Exception as e:  # noqa: BLE001
                     rec["post_error"] = f"registry write: {e}"
-                for step in ("trim_note", "alert", "failsafe", "shadow"):
+                for step in ("trim_note", "failsafe", "shadow"):
                     try:
-                        if step == "trim_note" and base_rule in ("R23", "user-close-line"):
-                            if not p.get("refresh"):
-                                _note_defensive_trim(sym, oid, rule, today, action=("bounce_pending" if is_bounce else "trimmed"))
+                        if step == "trim_note" and is_bounce and not p.get("refresh"):
+                            _note_defensive_trim(sym, oid, rule, today, action="bounce_pending")
                         elif step == "failsafe" and p.get("failsafe") and not p.get("refresh"):
                             fs = p["failsafe"]
                             subprocess.run([sys.executable, str(ROOT / "tools" / "price_alerts.py"), "add", "--symbol", sym, "--below", str(fs["level"]),
                                             "--mode", "close_confirm", "--id", fs["alert_id"], "--expires", (today + timedelta(days=60)).isoformat(),
                                             "--note", f"→ 動作：收盤 < {fs['level']} 失守 → 賣 {sym} {fs['qty']} 股（R23 兩段式失守線 = 10 日收盤低 −3%；auto_exec 先撤反彈單 {oid} 再貼盤賣）。這不是買進訊號、不是加碼點"],
-                                           capture_output=True, text=True, timeout=30)
-                        elif step == "alert" and p.get("alert_id"):
-                            subprocess.run([sys.executable, str(ROOT / "tools" / "price_alerts.py"), "remove", "--id", p["alert_id"]],
                                            capture_output=True, text=True, timeout=30)
                         elif step == "shadow":
                             kind = {"R30": "cf-r30-add", "R23": "cf-r23-exec", "user": "cf-r23-exec", "R25": "cf-r25-sleeve"}.get(base_rule.split("-")[0])
@@ -923,6 +1196,8 @@ def audit(day: str | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if "--reconcile" in sys.argv:
+        sys.exit(cmd_reconcile())
     if "--audit" in sys.argv:
         d = [a for a in sys.argv[1:] if re.match(r"\d{4}-\d{2}-\d{2}$", a)]
         sys.exit(audit(d[0] if d else None))

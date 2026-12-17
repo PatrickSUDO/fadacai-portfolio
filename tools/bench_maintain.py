@@ -230,7 +230,11 @@ def cmd_run(args):
     scores = {x["symbol"]: x["score"] for x in ((state.get("rotation") or {}).get("bench_all") or [])}
     leftside = set(_load(LEFTSIDE, {}).get("members") or {})
     live = _live_alert_ids(_load(ALERTS, {"alerts": []}), today.isoformat())
-    fresh = _fund_fresh(fund, dt.datetime.now(dt.timezone.utc))
+    now = dt.datetime.now(dt.timezone.utc)
+    fresh = _fund_fresh(fund, now)
+    # 逐檔看抓取時間（2026-12-17）：補抓別的票會更新整檔時間，舊的那幾檔不能再算一天
+    fund = {**fund, "tickers": {t: x for t, x in (fund.get("tickers") or {}).items()
+                                if _fund_fresh({"generated_at": x.get("fetched_at") or fund.get("generated_at")}, now)}}
     new, actions = decide(bench, held=held, leftside=leftside, fund=fund.get("tickers", fund), fund_fresh=fresh,
                           scores=scores, live_alerts=live, today=today)
     cap = {**DEFAULT_CAP, **(new.get("pool_cap") or {})}

@@ -166,15 +166,17 @@ def equity_metrics(series):
     # 以交易日數攤分再乘 252 年化。長空窗不進估計——舊版把 1/1 手動錨 → 6/1 首個刮取標記之間
     # 151 天的單一段攤進分母，等於把五個月空窗當零波動，年化波動算成 17.3%，重算為 33–39%，
     # 且與同期 β_SPY 2.6 在數學上互斥（隱含相關 >1）。Sharpe 改用 CAGR（整段幾何年化）減 rf。
+    # 週末標記歸到前一個週五、同一天取最後一筆（2026-12-17 修）：週末 journal 記的是週五收盤，週五標記多半是盤中值；
+    # 原本「週五→週六」交易日數為 0 整段丟掉，週五下半場的漲跌就從波動裡消失。
+    by_session = {}
+    for dt, v in zip(dates, vals):
+        by_session[date.fromordinal(dt.toordinal() - max(dt.weekday() - 4, 0))] = v
+    sess = sorted(by_session.items())
     seg = []  # (log return, 交易日數)
-    for i in range(1, len(series)):
-        gap = (dates[i] - dates[i - 1]).days
-        if gap <= 0 or gap > VOL_MAX_GAP_DAYS:
+    for (d0, v0), (d1, v1) in zip(sess, sess[1:]):
+        if (d1 - d0).days > VOL_MAX_GAP_DAYS:
             continue
-        td = _weekdays_between(dates[i - 1], dates[i])
-        if td <= 0:
-            continue
-        seg.append((math.log(vals[i] / vals[i - 1]), td))
+        seg.append((math.log(v1 / v0), _weekdays_between(d0, d1)))
     total_td = sum(td for _, td in seg)
     rf = 0.04
     try:

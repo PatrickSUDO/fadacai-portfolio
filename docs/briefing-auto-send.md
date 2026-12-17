@@ -26,8 +26,8 @@
   ⚠️ 注意: MU 急降 0.97→0.51
 
 💰 估值 & Thesis
-  📉 最低估: MU vs 公允價 −22%（三錨點中位 $375）
-  📈 最高估: ARM vs 公允價 +38%
+  📈 一年後基準價: NVDA +24%（本益比不變）
+  📉 低於現價: CRM −1%
   📋 今日 thesis: AVBO:q2-guide → partial 公允價 $460→$415（−9.8%）
 
 🔄 Sector Rotation
@@ -219,7 +219,7 @@ tools/briefing_runner.sh                  ← TCC-safe wrapper
             │
             ▼
         .claude/skills/briefing/SKILL.md (telegram tier)
-            ├── Step 0.65: 讀 fundamentals cache（三錨點估值輸入）
+            ├── Step 0.65: 讀 fundamentals cache（一年後基準價輸入）
             ├── Step 0.68: 讀 twitter/source-credit cache（Trusted+ 來源訊號）
             ├── T1: Earnings Window（from cache）
             ├── T2: Sentiment Pulse（EODHD sentiment_trend）
@@ -293,7 +293,7 @@ tools/briefing_runner.sh                  ← TCC-safe wrapper
 
 ## 機械執行排程（auto-exec 收盤前／收盤後，2026-11-05 重建）
 
-`tools/evening_pass.sh <preclose|close>` 由兩個 launchd job 每 5 分鐘叫一次，腳本自己用美東時間判斷時窗（preclose 15:40–15:58、close 16:15–19:00）、交易日、當天跑過沒有（`briefing-out/cache/evening-pass-<pass>-<日期>.done`），其餘時間立即退出。**會下真單**（腳本內設 `AUTO_EXEC_LIVE=1`）。
+`tools/evening_pass.sh <preclose|close>` 由兩個 launchd job 每 5 分鐘叫一次，腳本自己用美東時間判斷時窗（收盤前 20 到 2 分鐘、收盤後 15 分鐘到 19:00；平常日 15:40–15:58 與 16:15–19:00，13:00 收盤的半天交易日 12:40–12:58 與 13:15–19:00，算法在 `tools/exec_gates.py pass_window`）、交易日、當天跑過沒有（`briefing-out/cache/evening-pass-<pass>-<日期>.done`），其餘時間立即退出。**會下真單**（腳本內設 `AUTO_EXEC_LIVE=1`）。持倉、委託簿或行情不是這一輪抓的就不下單（rc=5），5 分鐘後重試；過了最後重試時間（平常日 15:50／18:40）才放棄並發 Telegram。
 
 - 範本：`tools/launchd/com.fadacai.auto-exec-preclose.plist`、`tools/launchd/com.fadacai.auto-exec-evening.plist`
 - **2026-11-05 教訓**：這兩個 plist 原本只存在舊機的 `~/Library/LaunchAgents`、沒進 repo，搬到 Mac mini 後 10/31–11/5 整週沒跑（PWR 11/4 跌破 $606 收盤線未掛單）。**新增任何 launchd job，範本一律進 `tools/launchd/`**；搬家時逐一安裝，並用 `launchctl list | grep fadacai` 對照本節清單。
@@ -307,10 +307,10 @@ for j in auto-exec-preclose auto-exec-evening tg-decisions; do sed "s#/Users/YOU
 ### 手機開關：「⏸ 今天不要跑」（2026-11-05，用戶「我不能在手機指導 mac 弄 launchctl」）
 
 不用碰 Mac 就能擋掉當天的自動執行：
-- **預告**：`tools/tg_flag_decisions.py` 的輪詢器在交易日美東 15:00–15:38 跑一次 `auto_exec.py --preclose` 乾跑（不下單），**有單才送**一則 Telegram「今天自動執行預告」，列出收盤前那輪會下的單，附一顆「⏸ 今天不要跑」。乾跑沒單就不送，每 10 分鐘再看一次，一天最多一則（`briefing-out/cache/auto-exec-notice-<日期>.json`）。隨時手動送：`python3 tools/tg_flag_decisions.py notice --force`。
-- **按下去**：寫 `briefing-out/cache/auto-exec-skip-<美東日期>`；`evening_pass.sh` 看到這個檔就當天收盤前、收盤後兩輪都不跑（`evening-pass.log` 記一行 `user skip`）。訊息改成「⏸ 已跳過」，按鈕換成「↩️ 恢復今天的自動執行」（刪檔，時窗內下一個 5 分鐘 tick 照跑）。
+- **預告**：`tools/tg_flag_decisions.py` 的輪詢器在交易日收盤前 60 到 22 分鐘（平常日美東 15:00–15:38）跑一次 `auto_exec.py --preclose` 乾跑（不下單），**有單才送**一則 Telegram「今天自動執行預告」，列出收盤前那輪會下的單，附一顆「⏸ 今天不要跑」。乾跑沒單就不送，每 10 分鐘再看一次，一天最多一則（`briefing-out/cache/auto-exec-notice-<日期>.json`）。隨時手動送：`python3 tools/tg_flag_decisions.py notice --force`。
+- **按下去**：寫 `briefing-out/cache/auto-exec-skip-<美東日期>`；`evening_pass.sh` 看到這個檔就當天收盤前、收盤後兩輪都不跑（`evening-pass.log` 記一行 `user skip`）；正在跑的那一輪會在送出下一張單之前停下（rc=6）。訊息改成「⏸ 已跳過」，按鈕換成「↩️ 恢復今天的自動執行」（刪檔，時窗內下一個 5 分鐘 tick 照跑）。
 - **不按 = 照跑**，預設行為不變。只擋當天，隔天自動恢復。已送出的單不會被撤（要撤到券商 App）。`EVENING_PASS_FORCE=1` 手動強跑不受跳過檔限制。
-- 檔名在 `evening_pass.sh` 與 `tg_flag_decisions.py`（`skip_path`）各寫一次，要改兩邊一起改。
+- 檔名在 `evening_pass.sh`、`tg_flag_decisions.py`（`skip_path`）、`exec_gates.py`（`skip_file`）各寫一次，要改三邊一起改。
 
 ## 旗標決定按鈕（Telegram inline keyboard，2026-11-04）
 
