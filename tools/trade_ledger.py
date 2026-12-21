@@ -425,7 +425,7 @@ def journal_reasons(root=ROOT, symbols=None):
 def _match_registry(rec, registry):
     """Find a resting order that plausibly produced this fill."""
     want = "B" if rec["side"] == "BOUGHT" else "S"
-    best = None
+    best, best_key = None, None
     for oid, entry in registry.items():
         # register-order can create a stub before the broker snapshot fills in
         # symbol/shares (cancelled-same-day rule orders, 2026-09-16) — skip those.
@@ -436,13 +436,31 @@ def _match_registry(rec, registry):
             entry = dict(entry, order_id=oid)
         if (entry.get("transaction") or "")[:1] != want:
             continue
-        lim = entry.get("limit_price") or 0
-        if lim and abs(rec["price"] - lim) / lim > 0.02:
+        # 2026-12-21（AMD 案）：市價單 limit 是 0，原本只剩標的與股數在比，12/21 的 3 股被配到 9/15 一張 6 股舊市價單、判成系統單；
+        # 2023 年的成交也會配到 2026 年才掛的單。加日期窗（registry 的 placed 其實是券商的「最後更新日」，first_seen 可能比成交晚一兩天，所以留 7 天）：
+        #   成交日不能早於這張單首見前 7 天、不能晚於最後一次看到它之後 14 天；有記到成交日（filled_on）的只認那天往前 7 天內。
+        # 沒有限價（市價單）就用成交均價比；同樣合格時，成交日相同、股數相同的優先。
+        rd = date.fromisoformat(rec["date"])
+        done = "FULL-FILLED" in (entry.get("state") or "")
+        try:
+            first, last, fo = entry.get("first_seen") or entry.get("placed"), entry.get("last_seen"), entry.get("filled_on")
+            if first and rd < date.fromisoformat(first) - timedelta(days=7):
+                continue
+            if last and rd > date.fromisoformat(last) + timedelta(days=14):
+                continue
+            if fo and not (date.fromisoformat(fo) - timedelta(days=7) <= rd <= date.fromisoformat(fo)):
+                continue
+        except ValueError:
+            pass
+        ref = entry.get("limit_price") or (entry.get("avg_exe_price") if done else 0) or 0
+        if ref and abs(rec["price"] - ref) / ref > 0.02:
             continue
         if entry.get("shares") and abs(rec["qty"] - entry["shares"]) > max(1.0, entry["shares"] * 0.5):
             continue
-        if best is None or abs(rec["price"] - lim) < abs(rec["price"] - (best.get("limit_price") or 0)):
-            best = entry
+        key = (0 if entry.get("filled_on") == rec["date"] else 1, 0 if entry.get("shares") == rec["qty"] else 1,
+               abs(rec["price"] - ref) if ref else float("inf"))
+        if best is None or key < best_key:
+            best, best_key = entry, key
     return best
 
 
