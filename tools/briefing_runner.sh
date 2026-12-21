@@ -246,6 +246,9 @@ step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/discovery_scan.py" en
 step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/discovery_scan.py" score >> "$LOG_DIR/launchd.log" 2>&1 || true
 # 左側名單（2026-12-03）：獲利預估上修、股價落後——名單重算在收盤後的 reentry_ev_runner.sh（不佔早上簡報時間），這裡只做每日補計分
 step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/leftside_scan.py" score >> "$LOG_DIR/launchd.log" 2>&1 || true
+# 反向折現影子帳（2026-12-21，H19）：每週記一次各檔「現價要求的成長 − 共識延伸」，滿 63 個交易日補對基準超額。display-only，不發訊息
+step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/rdcf_shadow.py" log >> "$LOG_DIR/launchd.log" 2>&1 || true
+step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/rdcf_shadow.py" score >> "$LOG_DIR/launchd.log" 2>&1 || true
 
 # Order snapshot must run daily and cannot be backfilled: Firstrade's order_status
 # endpoint returns ONLY resting orders, so an order placed and filled between two
