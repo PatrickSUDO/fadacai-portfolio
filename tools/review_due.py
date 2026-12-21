@@ -28,13 +28,19 @@ CACHE = os.path.join(ROOT, "briefing-out", "cache", "review-due.json")
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 CHECKS = [
-    # key, label, cadence_days, red_days, how to find last date
-    ("trade-review", "/trade-review 交易檢討", 14, 21, "file:research/last-trade-review.txt"),
-    ("portfolio-review", "/portfolio-review 全書檢視", 30, 45, "glob:briefing-out/portfolio-review-*.md"),
-    ("sa-quant-scan", "SA 量化榜掃描", 35, 50, "glob:research/sa-quant-scans/*.md"),
+    # key, label, cadence_days, red_days, how to find last date, what the reader should do
+    # 動作寫在每一項自己身上（2026-12-18）：原本 runner 在訊息最後固定加一句「trade-review 需要你在場」，
+    # SA 掃描到期時用戶照那句去跑了 /trade-review。哪一項到期，就只講那一項該做什麼。
+    ("trade-review", "/trade-review 交易檢討", 14, 21, "file:research/last-trade-review.txt",
+     "不用動手，美東平日 16:45–17:45 系統會自動跑；想現在跑才開互動 session 打 /trade-review"),
+    ("portfolio-review", "/portfolio-review 全書檢視", 30, 45, "glob:briefing-out/portfolio-review-*.md",
+     "不用動手，美東平日 11:30–15:00 系統會自動跑；想現在跑才開互動 session 打 /portfolio-review"),
+    ("sa-quant-scan", "SA 量化榜掃描", 35, 50, "glob:research/sa-quant-scans/*.md",
+     "開互動 session 說「跑 SA 量化榜掃描」（沒有斜線指令；這不是 /trade-review）"),
     # 1 年效期 token；過期 = launchd briefing 靜默全滅（2026-09-28 案）→ 提前 30 天提醒續期
     ("claude-token", "Claude 長效 token 續期（claude setup-token → .env）", 335, 358,
-     "file:research/claude-token-issued.txt"),
+     "file:research/claude-token-issued.txt",
+     "在終端機跑 claude setup-token，新 token 放進 .env，再把今天日期寫進 research/claude-token-issued.txt"),
 ]
 
 
@@ -61,7 +67,7 @@ def _last_date(spec: str):
 def run(today: date | None = None) -> dict:
     today = today or date.today()
     items = []
-    for key, label, cadence, red, spec in CHECKS:
+    for key, label, cadence, red, spec, action in CHECKS:
         last = _last_date(spec)
         days = (today - last).days if last else None
         if last is None:
@@ -74,7 +80,7 @@ def run(today: date | None = None) -> dict:
             status = "ok"
         items.append({
             "key": key, "label": label, "last": last.isoformat() if last else None,
-            "days": days, "cadence_days": cadence, "red_days": red, "status": status,
+            "days": days, "cadence_days": cadence, "red_days": red, "status": status, "action": action,
         })
     out = {"asof": today.isoformat(), "items": items,
            "any_due": any(i["status"] in ("due", "red", "unknown") for i in items)}
@@ -92,11 +98,13 @@ def lines(out: dict) -> list[str]:
         icon = "🔴" if i["status"] == "red" else "📋"
         if i["status"] == "unknown":
             res.append(f"📋 {i['label']}：找不到上次日期（{i['key']}）→ 請確認檔案")
+            res.append(f"　→ 動作：{i['action']}")
             continue
         res.append(
             f"{icon} {i['label']}已到期（上次 {i['last']}，{i['days']} 天前；週期 {i['cadence_days']} 天）"
-            + ("→ 今天執行，不再延" if i["status"] == "red" else "→ 執行")
+            + ("，不再延" if i["status"] == "red" else "")
         )
+        res.append(f"　→ 動作：{i['action']}")
     return res
 
 

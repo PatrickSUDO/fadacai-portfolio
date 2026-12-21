@@ -323,7 +323,7 @@ log "Checking review cadence (review_due.py)..."
 if ! REVIEW_DUE=$(python3 "$SCRIPT_DIR/review_due.py" 2>&1); then
   log "Review(s) due — pushing to Telegram"
   printf '%s\n' "$REVIEW_DUE" >> "$LOG_DIR/launchd.log"
-  printf '⏰ 檢討週期到期（briefing_runner，機械提醒）\n%s\n→ 動作：開互動 session 跑對應指令；trade-review 需要你在場做歸因，briefing 不代跑\n' "$REVIEW_DUE" \
+  printf '⏰ 檢討週期到期（briefing_runner，機械提醒）\n%s\n' "$REVIEW_DUE" \
     | python3 "$SCRIPT_DIR/tg_send.py" - >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
     || log "tg_send failed (non-fatal)"
 else
