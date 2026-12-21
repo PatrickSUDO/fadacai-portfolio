@@ -724,6 +724,28 @@ def compute_priced_in(sym: str, snapshot: dict) -> dict:
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
+def compute_reverse_dcf(sym_us: str, snapshot: dict, token: str) -> dict:
+    """反向折現（2026-12-21 用戶；display-only）：現價要求的 EPS 成長率 − 共識延伸的成長率，算法在 tools/reverse_dcf.py。
+
+    價格用 EODHD 前一收盤（市值 ÷ 股數在多股別公司會差到四成，不用）。只存變數供封存與 /trade-review 分層，
+    不進 EV、不進任何閘門（RULES-LEDGER H19）。任何一步失敗都只回 rdcf_gap_pp=None，不影響其他欄位。
+    """
+    try:
+        import reverse_dcf as rdcf
+        px = _safe_float(_eodhd_get(f"eod/{sym_us}", params={"filter": "last_close"}, token=token))
+        r = rdcf.implied({"snapshot": snapshot}, px, date.today())
+    except Exception as e:  # noqa: BLE001
+        return {"rdcf_gap_pp": None, "rdcf_note": f"{type(e).__name__}"}
+    if r.get("status") != "ok":
+        return {"rdcf_gap_pp": None, "rdcf_note": r.get("why")}
+    note = (f"收盤 {px:g}：現價要求 {r['implied_g_after']:+.1%}/年 vs 共識延伸 {r['expected_g']:+.1%}/年"
+            f"（要求報酬 {r['r']:.0%}、{r['years']} 年後本益比 {r['exit_pe']:g}）")
+    if r["flags"]:
+        note += "；" + "；".join(r["flags"])
+    return {"rdcf_price": px, "rdcf_implied_g": r["implied_g_after"], "rdcf_expected_g": r["expected_g"],
+            "rdcf_gap_pp": r["gap_pp"], "rdcf_label": r["label"], "rdcf_robust": r["robust"], "rdcf_note": note}
+
+
 def _parse_cli_tickers() -> list[str]:
     """--ticker SYM 或 --ticker SYM1,SYM2（單/多票模式，fetch + merge 進現有 cache）。"""
     out: list[str] = []
@@ -795,6 +817,7 @@ def main() -> int:
                 snapshot.get("forward_estimates"),
             )
             sv.update(compute_priced_in(sym, snapshot))   # priced_in_pct（display-only 變數）
+            sv.update(compute_reverse_dcf(sym_us, snapshot, token))   # rdcf_gap_pp（display-only 變數）
             result[sym] = {"snapshot": snapshot, "base_rate": base_rate, "self_valuation": sv,
                            "fetched_at": datetime.now(tz=timezone.utc).isoformat()}
             sv_note = (

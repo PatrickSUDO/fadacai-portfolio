@@ -244,6 +244,7 @@ def cmd_add(a):
         "source": a.source, "model": a.model, "thesis_ref": a.thesis_ref,
         "p_up_given_thesis": a.p_up_given_thesis, "priced_in_basis": a.priced_in_basis,
         "priced_in_pct": priced_in_pct,
+        "rdcf_gap_pp": a.rdcf_gap_pp,   # 反向折現：現價要求的成長 − 共識延伸（百分點）；只當變數存
         "note": a.note, "status": "pending", "created_at": today(),
         "resolution": None,
     }
@@ -447,6 +448,23 @@ def cmd_stats(a):
         print("  ⚠️ n<30 只記方向；顯著才討論把 priced_in 納入形狀規則（display-only 直到那時）")
     else:
         print(f"\npriced_in_pct 分層：已解決且帶 priced_in_pct 的樣本 {len(pin)} 筆（<6，累積中）")
+    # rdcf_gap_pp 分層（2026-12-21，RULES-LEDGER H19）：現價要求的成長高於共識延伸的那一組，是否更常 realized<EV
+    gp = [e for e in resolved if e.get("rdcf_gap_pp") is not None]
+    if len(gp) >= 6:
+        gp.sort(key=lambda e: e["rdcf_gap_pp"])
+        k = len(gp) // 3
+        terc = {"要求低": gp[:k], "中": gp[k:len(gp) - k], "要求高": gp[len(gp) - k:]}
+        print("\nrdcf_gap_pp 三分位（反向折現：現價要求的 EPS 年成長 − 共識延伸）→ realized<EV 比例 / mean Δ：")
+        for name, xs in terc.items():
+            if not xs:
+                continue
+            below = 100.0 * sum(1 for e in xs if e["resolution"]["vs_ev_pp"] < 0) / len(xs)
+            md = sum(e["resolution"]["vs_ev_pp"] for e in xs) / len(xs)
+            rng = f"{xs[0]['rdcf_gap_pp']:+.0f}pp…{xs[-1]['rdcf_gap_pp']:+.0f}pp"
+            print(f"  {name:10s} n={len(xs):<3d} [{rng}]  realized<EV {below:.0f}%  mean Δ {md:+.1f}pp")
+        print("  ⚠️ n<30 只記方向；連兩期同向且差距 ≥20pp 才討論用法（display-only 直到那時）")
+    else:
+        print(f"\nrdcf_gap_pp 分層：已解決且帶 rdcf_gap_pp 的樣本 {len(gp)} 筆（<6，累積中）")
     # priced-in branch calibration: pre-registered P(up | thesis right) vs realized
     pu = [e for e in quad["命中"] + quad["對但沒用"] if e.get("p_up_given_thesis") is not None]
     if pu:
@@ -493,6 +511,9 @@ def main():
     a.add_argument("--priced-in-basis", help="one line: thesis value vs consensus already priced")
     a.add_argument("--priced-in-pct", type=float,
                    help="fundamentals-snapshot self_valuation.priced_in_pct（市場前瞻 PE ÷ 目標 PEG×共識成長 − 1，%%）；"
+                        "display-only 變數，stats 三分位分層用")
+    a.add_argument("--rdcf-gap-pp", type=float,
+                   help="tools/reverse_dcf.py 的 gap_pp（現價要求的 EPS 年成長 − 共識延伸，百分點；正 = 現價要得比較多）；"
                         "display-only 變數，stats 三分位分層用")
     a.add_argument("--note")
     a.set_defaults(func=cmd_add)

@@ -171,6 +171,7 @@ python3 tools/ev_ledger.py resolve-due && python3 tools/ev_ledger.py stats
 - Goodhart 警戒：校準變好但分布變窄（永遠給 hedged 分布）= 假改善，對照分布寬度一起看
 - `stats` 的四項——獨立 n、Brier skill score（>0 才是技能）、`in_range`（分布外 = 漏分支非運氣）、thesis × 定價 2×2（「對但沒用」= priced-in 候選）——原樣抄進報告 第 4 節，`review_lint.py` 會查
 - **priced_in_pct 三分位**（2026-09-14 起 `stats` 自帶）：高三分位 realized<EV 比例是否顯著高於低三分位；n<30 只記方向。連兩期同向且差距 ≥20pp → 才討論把 priced_in 納入 probability-honesty-checker 的形狀規則表（display-only 直到那時）
+- **rdcf_gap_pp 三分位**（2026-12-21 起 `stats` 自帶，H19）：反向折現的差距（現價要求的 EPS 年成長 − 共識延伸）。看「要求高」那一組 realized<EV 比例是否高於「要求低」那一組；n<30 只記方向，連兩期同向且差距 ≥20pp 才討論用法。它與 priced_in_pct 高度同向，報告要寫明兩者有沒有分出不同的名字；沒有就只留一個
 
 **4a. A4 高估旗標（影子模式，Phase 1 只記錄不阻擋）**
 

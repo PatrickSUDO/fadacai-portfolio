@@ -154,9 +154,10 @@ python3 tools/ev_ledger.py add --ticker TICKER --slug <slug>-ev \
   --p-bull XX --p-base XX --p-bear XX \
   --fv-bull XXX --fv-base XXX --fv-bear XXX --ev-price XXX \
   --source stock-analysis --model <本次模型> --thesis-ref TICKER:<thesis-slug> \
-  --priced-in-pct <fundamentals-snapshot self_valuation.priced_in_pct>
+  --priced-in-pct <fundamentals-snapshot self_valuation.priced_in_pct> \
+  --rdcf-gap-pp <tools/reverse_dcf.py 的 gap_pp；N/A 就省略>
 ```
-到期由 briefing `resolve-due` 機械驗價（零判斷）；校準統計由 /trade-review 讀。**機率/公允價直接抄機率分布表，不重算**。`--priced-in-pct`（2026-09-14）從 cache 直接抄：= 市場前瞻 PE ÷（目標 PEG × 共識 EPS 成長，成長截斷 5–60%）− 1，正 = 成長已 priced in（`priced_in_note` 有完整算式）；**只是登錄變數，不進 EV、不改 Verdict**，/trade-review 用三分位驗「高 priced-in 是否更常 thesis 對但 realized<EV」。已知盲點：週期頂峰 EPS 讓 fwdPE 極低 → 深負 ≠ 便宜（MU 型），報告可引用但要標。cache 為 null 就省略參數。
+到期由 briefing `resolve-due` 機械驗價（零判斷）；校準統計由 /trade-review 讀。**機率/公允價直接抄機率分布表，不重算**。`--priced-in-pct`（2026-09-14）從 cache 直接抄：= 市場前瞻 PE ÷（目標 PEG × 共識 EPS 成長，成長截斷 5–60%）− 1，正 = 成長已 priced in（`priced_in_note` 有完整算式）；**只是登錄變數，不進 EV、不改 Verdict**，/trade-review 用三分位驗「高 priced-in 是否更常 thesis 對但 realized<EV」。已知盲點：週期頂峰 EPS 讓 fwdPE 極低 → 深負 ≠ 便宜（MU 型），報告可引用但要標。cache 為 null 就省略參數。`--rdcf-gap-pp`（2026-12-21）= 反向折現的差距（現價要求的 EPS 年成長 − 共識延伸，百分點），同樣只是登錄變數，/trade-review 用三分位驗（H19）。
 
 4b. **訊號擷取 & Thesis 候選（Signal Extraction，stock-analysis 預設開）**
 
@@ -312,6 +313,7 @@ python3 tools/fair_value.py TICKER=現價 [--fy2-eps <再下一財年 EPS 共識
 - 必須滿足 樂觀 > 基準 > 悲觀，不滿足 = 假設有誤，重算。悲觀價高於現價時要特別說明為什麼最壞也不虧（舊公式最常見的錯誤徵兆）。
 - **分析師目標價只列參考**：目標價 ÷ EPS 再乘回 EPS 是循環，不構成獨立證據。
 - `N/A`（下一財年 EPS ≤ 0 或缺共識）→ 改用營收倍數、淨值倍數或 EV/EBITDA，`--note` 的 method 照實寫。
+- **反向折現（對照，2026-12-21）**：`python3 tools/reverse_dcf.py TICKER=現價`——每年要賺 10%、十年後前瞻本益比 20 倍的前提下，本財年與下一財年照共識走，之後每年 EPS 還要長多少（現價要求），對照「下一財年成長率逐年向 8% 收斂」的同期年化（共識延伸）。報告在基準價表下方寫兩句：現價要求幾 %、共識延伸幾 %；判讀照工具輸出（差距 ±3 個百分點內或標「對假設敏感」= 沒有結論）。查得到分析師三到五年成長預估時用 `--start-growth` 帶入。**只比成長率：不產生公允價、不進基準價、不進 EV、不改 Verdict**（RULES-LEDGER H19 驗證中）。差距深負不等於便宜（週期頂峰時市場不信下一財年 EPS 守得住）；前瞻本益比 >60 倍的名字要對照營收成長一起讀。N/A 就略過。
 - **A4 自建錨（分歧）**：`self_valuation.own_target_price`（cache miss/stale 已由 `fetch_fundamentals.py --ticker` 補抓）；`unavailable` → `(self-val N/A)`；`low` → `⚠️低信心`；不進基準價、不進 EV，僅做分歧 flag。
 - **EPS 修正動能**：`forward_estimates` 另帶 `eps_revision_30d_pct` + `revisions_up/down_30d`，30 日共識上修=guidance 偏正領先訊號，供 thesis/P3 引用（非估值輸入）
 - stock-analysis 單股深度**每次都做 DCF 交叉**，改用**自建 `tools/simple_dcf.py`**（FMP free tier 無 getDCFValuation）：把 Agent 1 yfinance 已抓的數字餵進去——
@@ -524,7 +526,7 @@ raw data 必須是 fact 數值，**不能** 是 derived label。技術面只給 
    python3 tools/ev_ledger.py add --ticker TICKER --slug reentry-365d-ev --horizon-days 365 --spot <收盤> \
      --p-bull XX --p-base XX --p-bear XX --fv-bull XXX --fv-base XXX --fv-bear XXX --ev-price XXX \
      --source stock-analysis --model <本次模型> --thesis-ref TICKER:<本次登錄的 thesis slug> --p-up-given-thesis XX \
-     --priced-in-pct=<cache 值> --note "method=<fwdPE-cross|merger-arb|其他實際用的方法>；<一句最大的不確定來源>"
+     --priced-in-pct=<cache 值> --rdcf-gap-pp=<reverse_dcf.py 的 gap_pp，N/A 就省略> --note "method=<fwdPE-cross|merger-arb|其他實際用的方法>；<一句最大的不確定來源>"
    ```
    同 slug 會覆寫舊的 pending 預測。沒登這一筆 = 這次評估失敗，runner 會當失敗處理。
 4. **不做的事**：不下單、不撤單、不掛警報、不登 `decision_ledger`、不發 Telegram。過不過 R35 由 `reentry_gate.py` 機械判定；2026-11-13 起過門檻的由隔天早上 briefing 用即時價重判後直接掛起手倉（≤ $3,000），所以**這一筆 EV 會直接驅動真實買單**——`--ev-price` 與三情境公允價務必是機率分布表算出來的原數字，`--spot` 必填當日收盤（閘門用它判「股價是否已比預測時低 15% 以上」）。本模式的 Verdict 第一行仍照「R35 基準門檻」節寫 PASS／FAIL。
