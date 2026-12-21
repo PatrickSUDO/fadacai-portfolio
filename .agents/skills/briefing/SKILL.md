@@ -359,6 +359,8 @@ python3 tools/trade_ledger.py flags
      **T5.5 跨日反轉不攔這一類**：撿回是出場時就寫定的雙分支規則，`live` 判 ready 本身就是新數據（到價＋修正方向＋預期報酬過門檻）。「前幾天才賣、今天買回」不算無依據反轉（AMD 11/9 就是被這條擋掉的）；telegram 的跨日說明寫一句「依撿回規則買回，依據：…」即可。
   3. 狀態有變的候選各寫一行（例：`AMD 預期報酬 +7.6% 不過門檻，跌到 $504 以下才過`），沒變的不重講。`auto-stale`（起手單掛超過 7 天沒成交）→ `cancel_order` 後 `python3 tools/reentry_gate.py clear-order T`。起手單成交進倉 → `thesis_ledger.py resolve --id T:reentry-dual-branch --verdict passed --actual "撿回成交 N 股 @P" --position-status held`。
   4. `decision_ledger.py list` 裡 `reentry-*`（撿回）與 `entry-*`（觀察警報的新名字；過門檻一律送卡、不自動買，按「買」後同樣由 `live` 出單，`rule` 是 R35）：答 `buy` 的卡片單已併入第 2 點：`live` 的 `orders` 會帶 `source: card`（股數照卡片、限價 = 即時價與卡片價取低者），照單下即可。**不要自己讀卡片文字上的價格去掛**（CRDO 2026-11-13：照抄前一日收盤 $139.81，當天跳空到 $128，限價高出市價 9%，被市場端以 ref 1500 退件）；併購類特殊情況（`reentry-*-special`）仍走按鈕，不自動處理
+  5. **現金不夠買滿（2026-12-21 用戶「縮超過一半時改送卡，不要悄悄買一半」）**：`live` 自己處理，不要自己縮單或自己開卡。現金只夠買不到原訂股數的一半 → `live` 不出單、自動開一張 `fund-<代號>-<日期>` 決定卡（賣停泊 ETF 補足／只買現金夠的股數／這次不買），`skipped` 會寫明，照實轉述即可。卡片按了之後，隔天 `live` 的 `orders` 會照答案出單：帶 `fund` 欄位的那一筆**先照 `fund.steps` 賣停泊 ETF（day 限價單），`get_orders` 確認成交後才掛買單；沒成交就不買**（C7 不開槓桿），卡片保留。縮不到一半的照舊直接縮單，`basis` 會寫「現金只夠 N/M 股」。
+  6. **認列桶確認加碼卡（R41，2026-12-21）**：`tools/harvest_add.py run` 每晚由 `reentry_ev_runner.sh` 跑，條件全過的認列桶部位送一張 `<日期>-<代號>-add` 決定卡。答 `buy` → 照卡片按鈕說明掛單：股數照卡片，**限價 = 即時價與卡片寫的急漲上限取低者**（現價高於上限時就是掛在下面的回檔單），長效單、7 天沒成交撤；卡片寫了要先賣停泊 ETF 的，同樣先賣、成交後才買。下單後 `trade_ledger.py register-order --id <單號> --rule R41`、`decision_ledger.py done`。硬線照舊（>10%、財報 ±48h、R28a 買方鎖、內嵌槓桿）；下單當下任何一條不過就不掛，卡片 `done` 並寫原因。答 `skip` → `done`，不再問。
 
 **開旗紀律（強制，這是修好漏口的關鍵）：**
 凡在 briefing / journal 寫下 ⚠️ / 降桶候選 / 勿再向下加碼 / thesis 蒙塵 / 待覆判 的部位，**同一次必須開旗**：
@@ -556,7 +558,7 @@ python3 tools/review_due.py     # exit 2 = 有到期；同時寫 briefing-out/ca
 - 財報 < 3 天（用已知財報日歷）
 - 選擇權 < 14 天到期
 - **Swing Risk**：認列桶肥利潤（>+40%）+ 高 β + revision 轉折/題材降溫，且無對應落袋掛單 → `🔴 Swing Risk 未處理`（附建議可掛單）
-- **梯級停利到價/缺口**：認列桶倉位觸及下一梯級（+30/+60/+100/每+50pp）而無對應 GTC 掛單，或存量累計減碼低於級距應達比例 → `🟡 梯級缺口`（附補掛單，per `feedback/tiered-profit-taking.md`）
+- **梯級停利到價/缺口**：認列桶倉位觸及下一梯級（+30/+60/+100/每+50pp；**權重 <2% 的部位不看 +30% 那一級，2026-12-21，以 `position_guard` 的缺口清單為準、不要自己補掛**）而無對應 GTC 掛單，或存量累計減碼低於級距應達比例 → `🟡 梯級缺口`（附補掛單，per `feedback/tiered-profit-taking.md`）
 - **財報叢集**：未來 7 日財報窗內持倉合計 >20% → `🔴 叢集曝險 X%`（見 Section 4.5 step 6）
 - **現金滯留**：現金 >15–20% 且無 GTC 掛單覆蓋、無 dry powder 理由 → `🔴 飛輪滲漏`
 - **🚦 Regime break（Step 0.55，display-only）**：credit `widening_fast`（HY OAS Δ5d ≥ +25bp 或 Δ20d ≥ +50bp）/ VIX 期限 `inverted`（^VIX/^VIX3M ≥ 1.0）/ 半導體寬度 `divergence_flag`（SMH 距 52w 高 <5% 且寬度 <50%）→ 各 1 行附數字，不觸發自動動作

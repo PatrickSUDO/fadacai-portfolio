@@ -107,6 +107,8 @@ PRECOMPUTE_WATCH_MAX_DIST = 0.10         # 觀察警報還沒到價時，離觀�
 AUTO_BUYS_PER_DAY = 2
 AUTO_MIN_USD = 500.0                     # 現金只夠買不到這個金額就不掛
 AUTO_ORDER_LIVE_DAYS = 7                 # 起手單掛出後幾個日曆天內視為「等成交」，超過請撤
+FUND_PREFIX = "fund-"                    # 現金不夠買滿起手倉時問「要不要賣停泊 ETF 補足」的卡（2026-12-21）
+SHRINK_ASK_RATIO = 0.5                   # 現金只夠買不到原訂股數的一半 → 不悄悄縮單，改送卡。FN 12/8：卡片寫 6 股、現金只夠 3 股就只買了 3 股
 CARD_PREFIXES = ("reentry-", "entry-")     # 本閘門開的決定卡：撿回＝reentry-，觀察警報的新名字＝entry-
 TICKER_RE = re.compile(r"^[A-Z.]{1,6}$")   # 排除 ^VIX 這類指數
 EV_SPOT_DROP_STALE = 0.15                # 股價比 EV 預測當時低超過 15% → EV 視為過期、當晚重算（跌這麼多通常有新消息；
@@ -481,6 +483,66 @@ def starter(row: dict, pos: dict) -> dict:
             "cash_headroom": round(head, 2), "cash_short": round(max(0.0, cost - head), 2)}
 
 
+def cash_fit(want: int, px: float, head: float, answer: str | None) -> tuple[str, int]:
+    """起手倉遇到現金不夠時怎麼辦，回 (做法, 股數)。answer = 這檔 7 天內的補足卡答案（fund／small／skip／open／None）。
+    full 買滿｜shrink 照現金縮單（縮不到一半、或用戶選了只買現金夠的）｜fund 先賣停泊 ETF 再買滿｜ask 送卡｜wait 卡還沒按｜skip 不買。"""
+    can = int(max(head, 0) // px) if px else 0
+    fits = can >= 1 and can * px >= AUTO_MIN_USD
+    if can >= want:
+        return "full", want
+    if answer == "fund":
+        return "fund", want
+    if answer == "small":
+        return ("shrink", can) if fits else ("skip", 0)
+    if answer == "skip":
+        return "skip", 0
+    if answer == "open":
+        return "wait", 0
+    if fits and can >= want * SHRINK_ASK_RATIO:
+        return "shrink", can
+    return "ask", can
+
+
+def parking_source(pos: dict, roster: dict, shortfall: float) -> dict | None:
+    """補足要賣哪一檔停泊 ETF、幾股：roster benchmark_parking 裡市值最大的那一檔。"""
+    held = [p for p in pos.get("positions", []) if p.get("symbol") in (roster.get("benchmark_parking") or [])
+            and (p.get("last") or 0) > 0 and (p.get("qty") or 0) > 0]
+    if not held:
+        return None
+    p = max(held, key=lambda x: x["last"] * x["qty"])
+    sh = int(-(-shortfall // p["last"]))
+    if sh < 1 or sh > p["qty"]:
+        return None
+    return {"symbol": p["symbol"], "shares": sh, "est_usd": round(sh * p["last"], 2), "last": p["last"]}
+
+
+def fund_answers(today: date) -> dict:
+    """每檔最近一張補足卡的狀態：open／fund／small／skip（已處理完的一律當 skip，7 天內不重問）。"""
+    cut, out = (today - timedelta(days=AUTO_ORDER_LIVE_DAYS)).isoformat(), {}
+    for d in sorted(jload(DECISIONS, {"decisions": []}).get("decisions", []), key=lambda x: x.get("opened") or ""):
+        if not d.get("id", "").startswith(FUND_PREFIX) or not d.get("ticker") or (d.get("opened") or "") < cut:
+            continue
+        st, key = d.get("status"), (d.get("answer") or {}).get("key")
+        if st == "open":
+            out[d["ticker"]] = ("open", d["id"])
+        elif st == "answered" and key in ("fund", "small", "skip"):
+            out[d["ticker"]] = (key, d["id"])
+        elif st == "done":
+            out[d["ticker"]] = ("skip", d["id"])
+    return out
+
+
+def fund_card(tk: str, want: int, can: int, px: float, head: float, src: dict, today: date) -> dict:
+    opts = [f"fund=賣 {src['symbol']} 補足=下一次簡報先賣約 {src['shares']} 股 {src['symbol']}（約 ${src['est_usd']:,.0f}），成交後買滿 {want} 股 {tk}"]
+    if can >= 1 and can * px >= AUTO_MIN_USD:
+        opts.append(f"small=只買 {can} 股=不賣 {src['symbol']}，用現有現金買 {can} 股（約 ${can * px:,.0f}）")
+    opts.append("skip=這次不買=不下單；7 天內不再問，之後價格條件還在會重新判定")
+    return {"id": f"{FUND_PREFIX}{tk.lower()}-{today:%Y%m%d}", "ticker": tk,
+            "question": f"{tk} 起手倉要 {want} 股約 ${want * px:,.0f}，可動用現金只夠 {can} 股。要賣 {src['symbol']} 補足嗎？",
+            "detail": f"可動用現金 ${max(head, 0):,.0f}（現金 − 在掛買單 − ${CASH_BUFFER:,.0f} 緩衝），差 ${want * px - max(head, 0):,.0f}。系統不會自己賣停泊部位，所以來問你",
+            "expires": (today + timedelta(days=3)).isoformat(), "options": opts}
+
+
 CARD_BUY_RE = re.compile(r"(\d+)\s*股\s*@\s*\$?([\d.]+)")
 BAD_ORDER_STATES = ("REJECT", "CANCEL", "EXPIRE")
 
@@ -744,8 +806,8 @@ def scan(a) -> int:
 
 
 def cmd_live(a) -> int:
-    """早上簡報用：拿即時價（Firstrade 報價）把每檔候選重判一次，輸出可以直接掛的起手倉買單。不連網、不寫狀態、不下單。
-    掛單的人（briefing）照 orders 逐筆下單後跑 mark-bought。"""
+    """早上簡報用：拿即時價（Firstrade 報價）把每檔候選重判一次，輸出可以直接掛的起手倉買單。不連網、不下單。
+    掛單的人（briefing）照 orders 逐筆下單後跑 mark-bought。唯一的副作用：現金只夠買不到一半時開一張「賣停泊 ETF 補足」的決定卡（--dry-run 不開）。"""
     today = date.fromisoformat(a.asof) if a.asof else today_et()
     state = jload(STATE, {"tickers": {}})
     cands, pos, cal = candidates(today), jload(POS_STATE, {}), calibration()
@@ -811,6 +873,7 @@ def cmd_live(a) -> int:
     slots = max_pos - (pos.get("n_positions") or 0) - len(pending)
     ls_slots = LEFTSIDE_POOL_MAX - len((ls_pos & held) | {t for t in pending if is_ls(t) or t in ls_pos})
     levered = (pos.get("embedded_leverage") or {}).get("breach")
+    funds = fund_answers(today)
     ready.sort(key=lambda r: (0 if r.get("card") else 1, -(r["ev_pct"] - r["required_ev_pct"])))   # 卡片單先
     orders = []
     for row in ready:
@@ -830,13 +893,30 @@ def cmd_live(a) -> int:
         s, terms = starter(row, pos), card_terms(cd)
         cap = terms[1] if terms else None
         qty, px = (terms[0] if terms else s["shares"]), order_limit(row["close"], cap)
-        if qty * px > head:
-            qty = int(max(head, 0) // px)
-        cost = round(qty * px, 2)
-        if qty < 1 or cost < AUTO_MIN_USD:
-            skipped.append({"ticker": tk, "state": "ready", "why": f"可動用現金 ${max(head, 0):,.0f} 不夠掛起手倉（不自動賣 VOO）"})
+        want, (ans, fund_id) = qty, funds.get(tk, (None, None))
+        mode, qty = cash_fit(want, px, head, ans)
+        fund = None
+        if mode in ("ask", "fund"):
+            fund = parking_source(pos, roster, want * px - max(head, 0))
+            if not fund:
+                skipped.append({"ticker": tk, "state": "ready", "why": f"可動用現金 ${max(head, 0):,.0f} 不夠掛起手倉，也沒有夠賣的停泊 ETF"})
+                continue
+        if mode == "ask":
+            card = fund_card(tk, want, qty, px, head, fund, today)
+            res = add_decision(card, getattr(a, "dry_run", False))
+            skipped.append({"ticker": tk, "state": "ready", "fund_card": card["id"], "card_result": res,
+                            "why": f"可動用現金 ${max(head, 0):,.0f} 只夠 {qty}/{want} 股（縮超過一半）→ 不縮單，已送決定卡 {card['id']} 問要不要賣 {fund['symbol']} 補足"})
             continue
-        head -= cost
+        if mode == "wait":
+            skipped.append({"ticker": tk, "state": "ready", "why": f"現金不夠買滿，補足卡 {fund_id} 還沒按，今天不掛"})
+            continue
+        if mode == "skip":
+            skipped.append({"ticker": tk, "state": "ready", "why": (f"補足卡 {fund_id} 選了不買（7 天內不重問）；卡片還是 answered 的話跑 decision_ledger.py done --id {fund_id} --note 不買" if ans == "skip" and fund_id
+                                                                    else f"可動用現金 ${max(head, 0):,.0f} 不夠掛起手倉")})
+            continue
+        cost = round(qty * px, 2)
+        shrink_note = f"現金只夠 {qty}/{want} 股，照現金縮單；" if mode == "shrink" else ""
+        head -= min(cost, max(head, 0))
         slots -= 1
         ls_slots -= 1 if is_ls(tk) else 0
         br, watch = ("回檔" if row["branch"] == "low" else "走強"), row.get("kind") == "watch"
@@ -846,10 +926,15 @@ def cmd_live(a) -> int:
         how = ""
         if cd:
             how = f"卡片 {cd['id']} 已按「買」，限價取即時價 {row['close']} 與卡片價 {cap} 較低者 = {px}；"
+        how += shrink_note
+        if mode == "fund":
+            how += f"補足卡 {fund_id} 已按「賣 {fund['symbol']} 補足」；"
         after = [f"trade_ledger.py register-order --id <單號> --rule {rule}",
                  f"reentry_gate.py mark-bought {tk} --order-id <單號> --qty {qty} --limit {px} --state <get_orders 回的 state>"]
         if cd:
             after.append(f"decision_ledger.py done --id {cd['id']} --note \"掛 {qty} 股 @{px}（單號 <單號>）\"")
+        if fund_id and ans in ("fund", "small"):
+            after.append(f"decision_ledger.py done --id {fund_id} --note \"掛 {qty} 股 @{px}（單號 <單號>）\"")
         orders.append({
             "symbol": tk, "action": "BUY", "qty": qty, "order": {"type": "limit", "limit": px, "duration": "gt90"},
             "cost": cost, "rule": rule, "source": "card" if cd else "auto", "card_id": cd["id"] if cd else None,
@@ -858,6 +943,9 @@ def cmd_live(a) -> int:
                      + (f"；扣歷史偏差後 {row['ev_cal_pct']:+.1f}%" if row.get("ev_cal_pct") is not None else ""),
             "thesis_ref": row.get("ev_id"),
             "after": after,
+            **({"fund": {**fund, "card_id": fund_id,
+                         "steps": f"先賣 {fund['shares']} 股 {fund['symbol']}（day 限價單，價格用即時買價），get_orders 確認成交後才掛這張買單；"
+                                  "沒成交就不買（不開槓桿），補足卡保留、明天再判"}} if mode == "fund" else {}),
         })
     print(json.dumps({"asof": today.isoformat(), "orders": orders, "skipped": skipped, "no_price": watch,
                       "cash_headroom_after": round(head, 2),
@@ -1022,6 +1110,25 @@ def selftest(_a) -> int:
         assert r["state"] == want and r["branch"] == (None if want == "no-trigger" else "high"), (px, r["state"], r["why"])
     c = card(classify("FSLY", w, 13.9, pos=pos, st=E, today=t, cal=None, live_decision=None, inputs=winp), pos, None, t)
     assert c["id"].startswith("entry-FSLY-") and "開起手倉" in c["question"] and "觀察線" in c["detail"], c
+    # 現金不夠買滿（2026-12-21）：縮不到一半照縮、縮超過一半送卡、按了才賣停泊 ETF
+    assert cash_fit(6, 310, 5000, None) == ("full", 6)
+    assert cash_fit(6, 310, 1150, None) == ("shrink", 3)            # 剛好一半：照縮
+    assert cash_fit(7, 310, 1150, None) == ("ask", 3)               # 3/7 縮超過一半：送卡
+    assert cash_fit(6, 310, 400, None) == ("ask", 1)                # 連最低金額都不到：送卡
+    assert cash_fit(7, 310, 1150, "open") == ("wait", 0)
+    assert cash_fit(7, 310, 1150, "fund") == ("fund", 7)
+    assert cash_fit(7, 310, 1150, "small") == ("shrink", 3)
+    assert cash_fit(7, 310, 200, "small") == ("skip", 0)
+    assert cash_fit(7, 310, 1150, "skip") == ("skip", 0)
+    assert cash_fit(7, 310, 9000, "skip") == ("full", 7)            # 現金夠了就不看舊卡
+    _pos = {"positions": [{"symbol": "VOO", "last": 670.0, "qty": 86}, {"symbol": "QQQ", "last": 676.0, "qty": 31}, {"symbol": "FN", "last": 375.0, "qty": 3}]}
+    _r = {"benchmark_parking": ["VOO", "QQQ"]}
+    assert parking_source(_pos, _r, 1020.0) == {"symbol": "VOO", "shares": 2, "est_usd": 1340.0, "last": 670.0}
+    assert parking_source({"positions": []}, _r, 1020.0) is None
+    assert parking_source(_pos, _r, 670.0 * 87) is None             # 停泊不夠賣
+    _c = fund_card("FN", 7, 3, 310.0, 1150.0, parking_source(_pos, _r, 1020.0), date(2026, 12, 21))
+    assert _c["id"] == "fund-fn-20261221" and len(_c["options"]) == 3 and "賣 VOO 補足" in _c["options"][0]
+    assert len(fund_card("FN", 6, 1, 310.0, 400.0, parking_source(_pos, _r, 1460.0), date(2026, 12, 21))["options"]) == 2
     print("selftest ok")
     return 0
 
@@ -1048,6 +1155,7 @@ def main() -> int:
     lv = sub.add_parser("live")
     lv.add_argument("--prices", required=True, help="即時價，例 AMD=477.2,LRCX=171.5")
     lv.add_argument("--asof", default=None)
+    lv.add_argument("--dry-run", action="store_true", help="不開補足決定卡")
     sub.add_parser("watch")
     mb = sub.add_parser("mark-bought")
     mb.add_argument("ticker")

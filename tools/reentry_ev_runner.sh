@@ -113,6 +113,8 @@ if [[ -n "$QUEUE" ]]; then
 fi
 python3 "$SCRIPT_DIR/leftside_scan.py" sync-alerts >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "leftside sync-alerts failed (non-fatal)"
 python3 "$SCRIPT_DIR/leftside_scan.py" tranches >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "leftside tranches failed (non-fatal)"
+# R41 認列桶確認加碼（2026-12-21）：進場後走強的認列桶部位送一張「加 1%」決定卡，只送卡不下單
+python3 "$SCRIPT_DIR/harvest_add.py" run >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "harvest_add failed (non-fatal)"
 python3 "$SCRIPT_DIR/reentry_gate.py" status >> "$LOG" 2>&1
 log "ask（決定卡 → Telegram 按鈕）"
 python3 "$SCRIPT_DIR/tg_flag_decisions.py" ask >> "$LOG" 2>> "$LOG_DIR/reentry-ev-runner.err" || log "tg_flag_decisions ask failed (non-fatal)"

@@ -57,6 +57,15 @@ R23_LINES = (20, 30)
 R23_MODE = "shadow"         # 2026-10-30 用戶裁決：R23 改影子（auto_exec 不下單）。guard 仍算 armed/線（供 R28a 買方鎖與陳列），
                             # 但不掛 R23 警報、不報「缺警報／無旗標」缺口；r23_state 前綴「影子｜」。復活：兩檔同時改回 "live"。
 R8_TIERS = ((30, 15), (60, 15), (100, 20))  # (+% 未實現, 該級賣出 % of 原始股數)
+R8_SMALL_PCT = 2.0          # 2026-12-21 用戶：權重不到 2% 的認列桶部位跳過 +30% 那一級（CLS 1.5% 的起手倉漲 +39% 就被賣 3 股，部位永遠長不大）；+60% 起照舊
+
+
+def r8_due_tier(unreal, weight):
+    """該掛賣單的 R8 級距（+%）；沒有就回 None。權重 < R8_SMALL_PCT 的部位不看第一級。"""
+    if unreal is None:
+        return None
+    tiers = R8_TIERS[1:] if (weight is not None and weight < R8_SMALL_PCT) else R8_TIERS
+    return next((t for t, _ in tiers if unreal >= t), None)
 R14_DAYS = 30
 EARN_WINDOW_DAYS = 2
 RUNNER_FLOOR_PCT = 30       # C2（2026-09-14）：R8+R23 合計最多賣 70%，30% runner 對兩者合計生效
@@ -721,10 +730,9 @@ def build_state(*, sync_alerts=False):
         elif bucket == "認列" and pending_sell > sellable_left + 1e-6 and not any(("清倉" in (f.get("reason") or "")) or ("exit" in (f.get("id") or "")) or ("cut" in (f.get("id") or "")) for f in open_flags(flags, sym)):
             gaps.append(f"{sym}: 在掛賣單 {pending_sell:g} 股 > 保底前可賣 {sellable_left:.0f} 股（已賣 {cum_sold:.0f}%）→ 縮單，勿賣穿 30% runner（C2）")
         if bucket == "認列" and unreal is not None and not runner_floor_hit:
-            for tier_pct, _sell in R8_TIERS:
-                if unreal >= tier_pct and not sells:
-                    gaps.append(f"{sym}: R8 未實現 +{unreal:.0f}% ≥ +{tier_pct}% 級距但無在掛賣單 → 掛 GTC")
-                    break
+            tier_pct = r8_due_tier(unreal, weight)
+            if tier_pct is not None and not sells:
+                gaps.append(f"{sym}: R8 未實現 +{unreal:.0f}% ≥ +{tier_pct}% 級距但無在掛賣單 → 掛 GTC")
         if bucket == "樂透" and not open_stop_orders(registry, sym):
             gaps.append(f"{sym}: 樂透桶無在掛停損單 → 掛普通停損（R16；成本線，非移動）")
 
