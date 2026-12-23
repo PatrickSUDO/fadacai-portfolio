@@ -107,6 +107,8 @@ PRECOMPUTE_WATCH_MAX_DIST = 0.10         # 觀察警報還沒到價時，離觀�
 AUTO_BUYS_PER_DAY = 2
 AUTO_MIN_USD = 500.0                     # 現金只夠買不到這個金額就不掛
 AUTO_ORDER_LIVE_DAYS = 7                 # 起手單掛出後幾個日曆天內視為「等成交」，超過請撤
+INFLIGHT = ROOT / "briefing-out" / "cache" / "fund-exec-inflight.json"   # fund_exec.py 正在替哪幾檔下單（防簡報同時重複掛）
+INFLIGHT_MAX_MIN = 15
 FUND_PREFIX = "fund-"                    # 現金不夠買滿起手倉時問「要不要賣停泊 ETF 補足」的卡（2026-12-21）
 SHRINK_ASK_RATIO = 0.5                   # 現金只夠買不到原訂股數的一半 → 不悄悄縮單，改送卡。FN 12/8：卡片寫 6 股、現金只夠 3 股就只買了 3 股
 CARD_PREFIXES = ("reentry-", "entry-")     # 本閘門開的決定卡：撿回＝reentry-，觀察警報的新名字＝entry-
@@ -533,9 +535,10 @@ def fund_answers(today: date) -> dict:
 
 
 def fund_card(tk: str, want: int, can: int, px: float, head: float, src: dict, today: date) -> dict:
-    opts = [f"fund=賣 {src['symbol']} 補足=下一次簡報先賣約 {src['shares']} 股 {src['symbol']}（約 ${src['est_usd']:,.0f}），成交後買滿 {want} 股 {tk}"]
+    when = "盤中按下馬上執行，休市時按則下一次簡報執行："      # 2026-12-23：tg_flag_decisions 收到答案就叫 fund_exec.py
+    opts = [f"fund=賣 {src['symbol']} 補足={when}先賣約 {src['shares']} 股 {src['symbol']}（約 ${src['est_usd']:,.0f}），成交後買滿 {want} 股 {tk}"]
     if can >= 1 and can * px >= AUTO_MIN_USD:
-        opts.append(f"small=只買 {can} 股=不賣 {src['symbol']}，用現有現金買 {can} 股（約 ${can * px:,.0f}）")
+        opts.append(f"small=只買 {can} 股={when}不賣 {src['symbol']}，用現有現金買 {can} 股（約 ${can * px:,.0f}）")
     opts.append("skip=這次不買=不下單；7 天內不再問，之後價格條件還在會重新判定")
     return {"id": f"{FUND_PREFIX}{tk.lower()}-{today:%Y%m%d}", "ticker": tk,
             "question": f"{tk} 起手倉要 {want} 股約 ${want * px:,.0f}，可動用現金只夠 {can} 股。要賣 {src['symbol']} 補足嗎？",
@@ -816,6 +819,16 @@ def cmd_live(a) -> int:
         if "=" in kv:
             k, v = kv.split("=", 1)
             prices[k.strip().upper()] = float(v)
+    # fund_exec.py（按鈕當場執行）用券商此刻的現金、在掛買單與停泊 ETF 買價覆寫早上的快照
+    if getattr(a, "cash", None) is not None:
+        pos = {**pos, "cash": a.cash}
+    if getattr(a, "pending_buy", None) is not None:
+        pos = {**pos, "pending_buy_notional": a.pending_buy}
+    parking = set(jload(ROOT / "research" / "roster.json", {}).get("benchmark_parking") or [])
+    pos = {**pos, "positions": [{**p, "last": prices[p["symbol"]]} if p.get("symbol") in parking and p.get("symbol") in prices else p
+                                for p in pos.get("positions", [])]}
+    inflight = {} if getattr(a, "inflight_ok", False) else {
+        tk for tk, ts in (jload(INFLIGHT, {}) or {}).items() if eg.fresh(ts, INFLIGHT_MAX_MIN)}
     decs = [d for d in jload(DECISIONS, {"decisions": []}).get("decisions", [])
             if d.get("id", "").startswith(CARD_PREFIXES) and d.get("ticker")]
     live = {d["ticker"]: d["id"] for d in decs if d.get("status") in ("open", "answered")}
@@ -878,6 +891,9 @@ def cmd_live(a) -> int:
     orders = []
     for row in ready:
         tk, cd = row["ticker"], row.get("card")
+        if tk in inflight:
+            skipped.append({"ticker": tk, "state": "ready", "why": "補足卡按下後 fund_exec.py 正在下這檔的單，這裡不重複掛；幾分鐘後看 Telegram 的結果"})
+            continue
         if bought_today + len(orders) >= AUTO_BUYS_PER_DAY:
             skipped.append({"ticker": tk, "state": "ready", "why": f"今天已達自動撿回上限 {AUTO_BUYS_PER_DAY} 檔，明天再判"})
             continue
@@ -1156,6 +1172,9 @@ def main() -> int:
     lv.add_argument("--prices", required=True, help="即時價，例 AMD=477.2,LRCX=171.5")
     lv.add_argument("--asof", default=None)
     lv.add_argument("--dry-run", action="store_true", help="不開補足決定卡")
+    lv.add_argument("--cash", type=float, default=None, help="用券商此刻的現金覆寫快照（fund_exec.py 用）")
+    lv.add_argument("--pending-buy", type=float, default=None, help="用券商此刻的在掛買單金額覆寫快照（fund_exec.py 用）")
+    lv.add_argument("--inflight-ok", action="store_true", help="不看 fund-exec-inflight 標記（只有 fund_exec.py 自己用）")
     sub.add_parser("watch")
     mb = sub.add_parser("mark-bought")
     mb.add_argument("ticker")

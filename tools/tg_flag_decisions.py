@@ -335,9 +335,28 @@ def build_decision_text(d: dict) -> str:
         if o.get("effect"):
             lines.append(f"• {o['label']} → {o['effect']}")
     exp = date.fromisoformat(d["expires"]).strftime("%m/%d") if d.get("expires") else None
-    lines.append("按了只記錄你的決定，不會立刻下單；執行在下一次 briefing（美東 11:00）或你開 session 時。"
-                 + (f"{exp} 前沒按 = 維持現狀。" if exp else ""))
+    how = ("盤中按「補足」或「只買」會馬上下單，結果另傳一則；休市時按，下一次 briefing（美東 11:00）執行。" if d.get("id", "").startswith(FUND_PREFIX)
+           else "按了只記錄你的決定，不會立刻下單；執行在下一次 briefing（美東 11:00）或你開 session 時。")
+    lines.append(how + (f"{exp} 前沒按 = 維持現狀。" if exp else ""))
     return "\n".join(lines)
+
+
+FUND_PREFIX, FUND_EXEC_KEYS = "fund-", ("fund", "small")
+
+
+def spawn_fund_exec(dec_id: str, a) -> bool:
+    """補足卡（reentry_gate 的 fund-*）按了「補足／只買」→ 背景叫 fund_exec.py 當場執行（2026-12-23，FIVE 案：
+    簡報跑完才按，原本要等到隔天）。盤中才會真的下單，結果由它自己發一則 Telegram；測試用的副本不叫。"""
+    if Path(a.decisions) != DEFAULT_DECISIONS or getattr(a, "fake_updates", None):
+        return False
+    try:
+        out = open(ROOT / "briefing-out" / "fund-exec.log", "a")
+        subprocess.Popen([sys.executable, str(TOOLS / "fund_exec.py"), "run", "--card", dec_id],
+                         cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception as e:  # noqa: BLE001
+        append_log(a.log, {"event": "fund_exec_spawn_failed", "decision_id": dec_id, "error": str(e)[:200]})
+        return False
 
 
 def handle_decision(cq_id: str, chat_id: str, mid, dec_id: str, key: str, orig: str,
@@ -350,6 +369,8 @@ def handle_decision(cq_id: str, chat_id: str, mid, dec_id: str, key: str, orig: 
     if act == "answered":
         toast = f"已記錄：{ans.get('label')}"
         line = f"✅ 已選（{stamp()} ET）：{ans.get('label')}。{ans.get('effect') or ''}"
+        if dec_id.startswith(FUND_PREFIX) and key in FUND_EXEC_KEYS and spawn_fund_exec(dec_id, a):
+            line += "\n⚙️ 盤中的話正在下單，一兩分鐘內另傳結果。"
     elif act == "already_closed" and ans:
         when = (ans.get("at") or "")[5:16].replace("T", " ").replace("-", "/")
         toast = f"已選過：{ans.get('label')}（這一下不算）"
