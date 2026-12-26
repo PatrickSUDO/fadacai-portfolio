@@ -8,6 +8,10 @@ Why：2026-11-20 回撤檢討（tools/backtests/drawdown_postmortem_2026-11-20.p
 
 每條線都用**同一個個股格報酬**（你實際的選股與進出：今日市值 − 今日淨買進，除以昨日市值），只差「抱多少」與「沒抱的放哪」：
   actual     實際配置：個股、VOO、現金類照實際比重（收盤對收盤；選擇權不計）——對照基準
+             停泊格持有什麼就算什麼的報酬（2026-12-26 修：原本整格一律套 VOO 報酬，11/23 起持有的 QQQ 被當成 VOO，
+             actual 登記後到 12/23 少算 0.21pp；`r_park` = 前一日收盤各停泊 ETF 市值加權的還原報酬。vt25_voo 的「其餘放 VOO」照舊用 VOO。
+             已記的列沒有 --rebuild（重建會連帶改動其他線的歷史），只把 actual 那條線自 11/24 起逐日補上
+             「停泊比重 × (r_park − r_voo)」、每列加 `r_park` 欄；其餘六條線與所有欄位原樣。修正前備份 research/policy-shadow.jsonl.bak-2026-12-26）
   park_sgov  實際配置，但停泊的 VOO 改放 SGOV ——單獨驗 R33
   vt20/25/30 波動目標：個股曝險 = min(1, 目標 ÷ 個股格 20 日實現波動)，週五收盤決定、變動 <10 個百分點不動、隔日生效，其餘放 SGOV
   vt25_voo   波動目標 25%，其餘放 VOO ——驗「波動目標若保留 R33」
@@ -131,7 +135,7 @@ def build_inputs() -> tuple[pd.DataFrame, dict]:
         pos0[f["symbol"]] -= _signed_qty(f)
     syms = sorted(set(pos0) | {f["symbol"] for f in fills}); ym = {s: s.replace(".", "-") for s in syms}
     raw = yf.download(sorted(set(ym.values())), start="2025-12-20", progress=False, auto_adjust=False)["Close"]
-    adj = yf.download(["VOO", "SGOV", "SMH"], start="2025-06-01", progress=False, auto_adjust=True)["Close"]
+    adj = yf.download(sorted({"VOO", "SGOV", "SMH"} | park), start="2025-06-01", progress=False, auto_adjust=True)["Close"]
     last = min(_final_day(), pd.Timestamp(anchor))
     days = raw.index[(raw.index >= HIST_START) & (raw.index <= last)]
     nopx = [s for s in syms if ym[s] not in raw.columns or raw[ym[s]].reindex(days).isna().all()]
@@ -145,14 +149,17 @@ def build_inputs() -> tuple[pd.DataFrame, dict]:
         for f in by.get(d, []):
             s = f["symbol"]; cur[s] = cur.get(s, 0.0) + _signed_qty(f)
             if s not in nopx: nb[cls(s)] += -f["amount"]
-        mv = defaultdict(float)
+        mv = defaultdict(float); mvp = {}
         for s, q in cur.items():
             if abs(q) < 1e-6 or s in nopx: continue
             p = raw.at[d, ym[s]]
             if np.isnan(p): p = raw[ym[s]].loc[:d].ffill().iloc[-1]
-            if not np.isnan(p): mv[cls(s)] += q * p
-        rows.append({"date": d, **{f"mv_{k}": mv[k] for k in ("conv", "harv", "voo", "cl", "other")}, **{f"nb_{k}": nb[k] for k in ("conv", "harv", "other")}})
+            if not np.isnan(p):
+                mv[cls(s)] += q * p
+                if cls(s) == "voo": mvp[s] = q * p
+        rows.append({"date": d, **{f"mv_{k}": mv[k] for k in ("conv", "harv", "voo", "cl", "other")}, **{f"nb_{k}": nb[k] for k in ("conv", "harv", "other")}, "mvp": mvp})
     F = pd.DataFrame(rows).set_index("date")
+    mvp_prev = F.pop("mvp").shift(1)                      # 停泊格前一日收盤各 ETF 的市值 → 當日報酬的權重
     F["mv_s"] = F.mv_conv + F.mv_harv; F["nb_s"] = F.nb_conv + F.nb_harv
     amt = pd.Series(0.0, index=days)                      # 每日現金流（含選擇權）；現金往回推：收盤現金 = 即時現金 − 之後所有成交的現金流
     for f in allf:
@@ -163,6 +170,11 @@ def build_inputs() -> tuple[pd.DataFrame, dict]:
         prev = F[f"mv_{k}"].shift(1)
         F[f"r_{k}"] = ((F[f"mv_{k}"] - F[f"nb_{k}"]) / prev - 1).where(prev > 1.0, 0.0).fillna(0.0)
     F["r_voo"] = adj["VOO"].pct_change().reindex(F.index).fillna(0.0)
+    radj = adj.pct_change(fill_method=None).reindex(F.index).fillna(0.0)
+    def _r_park(d):
+        w = mvp_prev.get(d); w = {s: v for s, v in (w if isinstance(w, dict) else {}).items() if s in radj.columns and v > 0}
+        return sum(v * radj.at[d, s] for s, v in w.items()) / sum(w.values()) if w else F.at[d, "r_voo"]
+    F["r_park"] = [float(_r_park(d)) for d in F.index]    # 停泊格實際持有的 ETF（VOO／QQQ…）市值加權報酬；空格時 = VOO
     F["r_sgov"] = adj["SGOV"].pct_change().reindex(F.index).fillna(0.0)
     F["smh"] = adj["SMH"].reindex(F.index).ffill()
     F["vol20"] = F.r_s.rolling(VOL_LB).std() * np.sqrt(252)
@@ -199,7 +211,7 @@ def step_day(prev: dict, x: dict, lag: dict, friday: bool) -> dict:
     ret = cs * cf * x["r_conv"] + (1 - cs) * hf * x["r_harv"] + (1 - real) * r_sg - COST * abs(real - prev["exp"]["vt25_r15"])
     nav["vt25_r15"] = prev["nav"]["vt25_r15"] * (1 + ret)
     exp["actual"] = exp["park_sgov"] = lag["w_s"]
-    nav["actual"] = prev["nav"]["actual"] * (1 + lag["w_s"] * r_s + lag["w_voo"] * r_voo + lag["w_cl"] * r_sg + lag["w_other"] * x["r_other"])
+    nav["actual"] = prev["nav"]["actual"] * (1 + lag["w_s"] * r_s + lag["w_voo"] * x.get("r_park", r_voo) + lag["w_cl"] * r_sg + lag["w_other"] * x["r_other"])
     nav["park_sgov"] = prev["nav"]["park_sgov"] * (1 + lag["w_s"] * r_s + (lag["w_voo"] + lag["w_cl"]) * r_sg + lag["w_other"] * x["r_other"])
     return {"nav": nav, "exp": exp, "held": held, "cf": cf}
 
@@ -214,14 +226,14 @@ def run_engine(F: pd.DataFrame, rows: list[dict]) -> list[dict]:
     out = []
     for i in range(start, len(idx)):
         d = idx[i]; a = F.iloc[i]; b = F.iloc[i - 1]
-        x = {k: float(a[k]) for k in ("r_s", "r_conv", "r_harv", "r_other", "r_voo", "r_sgov")}; x["vol20"] = float(a["vol20"])
+        x = {k: float(a[k]) for k in ("r_s", "r_conv", "r_harv", "r_other", "r_voo", "r_park", "r_sgov")}; x["vol20"] = float(a["vol20"])
         lag = {k: (0.0 if np.isnan(b[k]) else float(b[k])) for k in ("w_s", "w_voo", "w_cl", "w_other", "conv_share")}; lag["breaker"] = bool(b["breaker"])
         new = step_day(prev, x, lag, d.weekday() == 4)
         if str(d.date()) < NAV_START: new["nav"] = dict(prev["nav"])
         prev = new
         if str(d.date()) >= NAV_START:
             out.append({"date": str(d.date()), "pre": str(d.date()) <= REG, "r_s": round(x["r_s"], 6), "r_conv": round(x["r_conv"], 6), "r_harv": round(x["r_harv"], 6),
-                        "r_voo": round(x["r_voo"], 6), "r_sgov": round(x["r_sgov"], 6), "vol20": None if np.isnan(x["vol20"]) else round(x["vol20"], 4),
+                        "r_voo": round(x["r_voo"], 6), "r_park": round(x["r_park"], 6), "r_sgov": round(x["r_sgov"], 6), "vol20": None if np.isnan(x["vol20"]) else round(x["vol20"], 4),
                         "w_s": round(lag["w_s"], 4), "w_voo": round(lag["w_voo"], 4), "conv_share": round(lag["conv_share"], 4), "breaker": lag["breaker"],
                         "smh": None if np.isnan(a["smh"]) else round(float(a["smh"]), 2), "mark": None if np.isnan(a["mark"]) else round(float(a["mark"]), 2),
                         "nav": {p: round(v, 4) for p, v in new["nav"].items()}, "exp": {p: round(v, 4) for p, v in new["exp"].items()},
@@ -343,6 +355,9 @@ def cmd_selftest(a) -> int:
     assert abs(o["exp"]["vt25_r15"] - (0.4 * 1.0 + 0.6 * (0.5 - 0.4) / 0.6)) < 1e-9                # 熔斷中信念桶維持 100%，認列桶吸收全部減碼
     assert abs(o["nav"]["actual"] - 100 * (1 + 0.6 * -0.10 + 0.3 * -0.02)) < 1e-9
     assert abs(o["nav"]["park_sgov"] - 100 * (1 + 0.6 * -0.10)) < 1e-9
+    o3 = step_day(prev, dict(x, r_park=0.01), lag, True)                                           # 停泊格實際持有的不是 VOO：actual 用 r_park，vt25_voo 仍用 VOO
+    assert abs(o3["nav"]["actual"] - 100 * (1 + 0.6 * -0.10 + 0.3 * 0.01)) < 1e-9 and abs(o3["nav"]["vt25_voo"] - o["nav"]["vt25_voo"]) < 1e-12
+    assert abs(o3["nav"]["park_sgov"] - o["nav"]["park_sgov"]) < 1e-12
     lag2 = dict(lag, breaker=False); o2 = step_day(prev, x, lag2, False)
     assert abs(o2["exp"]["vt25_r15"] - 0.5) < 1e-9                                                  # 沒熔斷時與 vt25 相同
     nav = pd.Series([100, 110, 99, 120.0]); st = _stats(nav); assert abs(st["mdd"] - (99 / 110 - 1)) < 1e-4 and st["calmar"] is None
