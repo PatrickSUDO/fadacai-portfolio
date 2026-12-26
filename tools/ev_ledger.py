@@ -202,6 +202,51 @@ def horizon_band(days):
     return "?"
 
 
+def rank_skill(resolved, n_perm=5000, seed=20261226):
+    """排序能力（2026-12-26）：EV 較高的那一檔，實際報酬是否也較高。
+    只在「同一個預測週 × 同一個 horizon 帶」內成對比較——同桶的窗口幾乎相同，
+    大盤漲跌互相抵銷，不必另抓基準價。回傳 (一致對數, 成對數, 桶數, 單尾 p)；
+    p = 桶內打亂實際報酬後，一致對數 ≥ 觀察值的比例。
+    帳戶級條目與 spot_unverified 條目不計。"""
+    import random
+    buckets = {}
+    for e in resolved:
+        r = e["resolution"]
+        if (e["ticker"] in PORTFOLIO_TICKERS or e.get("spot_unverified")
+                or e.get("ev_pct") is None or r.get("realized_pct") is None):
+            continue
+        wk = parse_date(e["forecast_date"]).isocalendar()[:2]
+        buckets.setdefault((wk, horizon_band(e["horizon_days"])), []).append(
+            (e["ev_pct"], r["realized_pct"]))
+    buckets = [b for b in buckets.values() if len(b) >= 2]
+
+    def score(evs, ys):
+        conc = pairs = 0
+        for i in range(len(evs)):
+            for j in range(i + 1, len(evs)):
+                if evs[i] == evs[j] or ys[i] == ys[j]:
+                    continue
+                pairs += 1
+                conc += (evs[i] - evs[j]) * (ys[i] - ys[j]) > 0
+        return conc, pairs
+
+    conc = pairs = 0
+    for b in buckets:
+        c, p = score([x[0] for x in b], [x[1] for x in b])
+        conc, pairs = conc + c, pairs + p
+    if not pairs:
+        return 0, 0, len(buckets), None
+    rng, ge = random.Random(seed), 0
+    for _ in range(n_perm):
+        tot = 0
+        for b in buckets:
+            ys = [x[1] for x in b]
+            rng.shuffle(ys)
+            tot += score([x[0] for x in b], ys)[0]
+        ge += tot >= conc
+    return conc, pairs, len(buckets), (ge + 1) / (n_perm + 1)
+
+
 # ── commands ────────────────────────────────────────────────────────────────
 def cmd_add(a):
     entries = load()
@@ -304,9 +349,14 @@ def cmd_resolve(a):
 
 def cmd_resolve_due(a):
     entries = load()
-    done, failed = [], []
+    done, failed, waiting = [], [], []
     for i, e in enumerate(entries):
         if e["status"] == "pending" and e["target_date"] <= today():
+            # 到期當天的日線還是盤中價（yfinance 仍標成 Close）；個股等隔天收盤已定再驗（2026-12-26：
+            # 已驗收 13 筆個股的 realized 與當日收盤差 −2.7%～+2.0%）。帳戶級條目對 equity-marks，不受影響。
+            if e["ticker"] not in PORTFOLIO_TICKERS and e["target_date"] == today():
+                waiting.append(e["id"])
+                continue
             try:
                 entries[i] = _resolve_entry(dict(e))
                 done.append(entries[i])
@@ -320,7 +370,9 @@ def cmd_resolve_due(a):
               f"bucket={r['bucket']}, brier={r['brier']}, {r['method']})")
     for f in failed:
         print(f"⚠️ {f['id']}: {f['error']}")
-    if not done and not failed:
+    if waiting:
+        print(f"⏳ 今天到期、等收盤後（明天）再驗: {', '.join(waiting)}")
+    if not done and not failed and not waiting:
         print("nothing due")
 
 
@@ -357,6 +409,11 @@ def cmd_stats(a):
     errs = [e["resolution"]["vs_ev_pp"] for e in resolved]
     print(f"\nEV error (realized − EV, pp): mean {sum(errs)/len(errs):+.2f} | "
           f"mean|.| {sum(abs(x) for x in errs)/len(errs):.2f} | n={len(errs)}")
+    unver = [e for e in resolved if e.get("spot_unverified")]
+    if unver and len(unver) < len(resolved):
+        ok = [e["resolution"]["vs_ev_pp"] for e in resolved if not e.get("spot_unverified")]
+        print(f"  去掉登錄價不可驗的 {len(unver)} 筆（{', '.join(e['id'] for e in unver)}）: "
+              f"mean {sum(ok)/len(ok):+.2f} | mean|.| {sum(abs(x) for x in ok)/len(ok):.2f} | n={len(ok)}")
     n_ind = independent_n(resolved)
     print(f"獨立 n（target_date {CLUSTER_DAYS} 天內視同一叢）: {n_ind} / {len(resolved)} 筆"
           f"{'  ⚠️ n<30 只記方向，不改規則' if n_ind < 30 else ''}")
@@ -482,6 +539,19 @@ def cmd_stats(a):
         for g, xs in sorted(groups.items()):
             print(f"  {g:12s} n={len(xs):<3d} mean Δ {sum(xs)/len(xs):+.2f}pp "
                   f"| mean|Δ| {sum(abs(x) for x in xs)/len(xs):.2f}pp")
+    # 排序能力（2026-12-26，tools/backtests/ev_rank_skill_2026-12-26.py）：校準之外單獨看「分不分得出誰比較好」
+    conc, pairs, nb, p1 = rank_skill(resolved)
+    long_pending = sorted(e["target_date"] for e in pending if e["horizon_days"] >= 180
+                          and e["ticker"] not in PORTFOLIO_TICKERS)
+    print(f"\n排序能力（同預測週、同 horizon 帶內成對比較；EV 較高者實際也較高的比例）:")
+    if pairs:
+        print(f"  {conc}/{pairs} 對 = {100.0*conc/pairs:.0f}%（{nb} 桶；五成 = 沒有排序能力）| 桶內置換單尾 p {p1:.3f}")
+    else:
+        print("  尚無可比的成對")
+    if pairs < 100:
+        print(f"  ⚠️ 成對數 <100 只記方向，不下結論、不改規則"
+              + (f"；365 天預測 {len(long_pending)} 筆待到期（{long_pending[0]} 起，"
+                 f"{long_pending[-1]} 前到齊）" if long_pending else ""))
 
 
 # ── cli ─────────────────────────────────────────────────────────────────────
