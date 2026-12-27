@@ -237,6 +237,21 @@ if [[ $PS_RC -eq 2 && ! -f "$PS_MARK" ]]; then
     && touch "$PS_MARK" || log "tg_send failed (non-fatal)"
 fi
 
+# 成交帳分割口徑每週一稽核（2026-12-27：SPLITS 漏了 7 檔、已存的列沒重算，68 筆舊成交的價格口徑錯了一年多沒人發現）。
+# 對照 yfinance 的分割紀錄，只查近 400 天有成交的代號；有缺漏（exit 2）直推 Telegram，一週一次。
+if [[ "$(date +%u)" == "1" || "${SPLIT_AUDIT_FORCE:-0}" == "1" ]]; then
+  log "Trade ledger split audit (weekly)..."
+  SA_RC=0; SA_OUT=$(step uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/trade_ledger.py" split-audit --recent-days 400 2>> "$LOG_DIR/launchd.err") || SA_RC=$?
+  if [[ $SA_RC -eq 2 ]]; then
+    log "Split audit found gaps — pushing to Telegram"
+    printf '⚠️ 成交帳分割口徑有缺漏（briefing_runner，機械提醒）\n%s\n→ 動作：開互動 session 說「補分割表」——把 missing_in_SPLITS 那幾行加進 tools/trade_ledger.py 的 SPLITS，再跑 split-audit --fix\n' "$SA_OUT" \
+      | python3 "$SCRIPT_DIR/tg_send.py" - >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
+      || log "tg_send failed (non-fatal)"
+  elif [[ $SA_RC -ne 0 ]]; then
+    log "split-audit failed rc=$SA_RC (non-fatal)"
+  fi
+fi
+
 # R34（2026-10-20）：發現層跨板塊新鮮訊號（display-only，63 日計分）；宇宙每週刷新
 # 2026-10-30 ranker F8 驗證後只供 L2 名單、不觸發進場；每筆同日 enrich 30 日 revision 方向 + priced_in_pct（前瞻翻案門的資料層）
 log "Discovery scan (R34, display-only)..."

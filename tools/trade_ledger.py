@@ -75,11 +75,20 @@ BENCH_SEMI = "SMH.US"
 # {symbol: [(effective_date, ratio)]} — a fill BEFORE effective_date has its price
 # divided by ratio and its quantity multiplied by it, so both are comparable to
 # post-split quotes and to the current share count.
-# Add new splits here; ingest recomputes split_adj_price on every run.
+# Add new splits here; ingest recomputes split_adj_price on every run (resplit()).
+# ratio < 1 = reverse split. `split-audit` 對照 yfinance 的分割紀錄抓漏（runner 每週一跑）。
+# 2026-12-27：原本只有 NVDA／ANET／CRWD，且已存的列沒有重算——68 筆 2023–2025 成交的 split_adj_price 口徑錯。
 SPLITS = {
     "NVDA": [("2024-06-10", 10.0)],
     "ANET": [("2024-12-04", 4.0)],
     "CRWD": [("2026-07-02", 4.0)],
+    "SMCI": [("2024-10-01", 10.0)],
+    "NOW": [("2025-12-18", 5.0)],
+    "XLE": [("2025-12-05", 2.0)],
+    "TQQQ": [("2025-11-20", 2.0)],
+    "USD": [("2024-11-07", 2.0), ("2025-11-20", 2.0)],
+    "TMF": [("2023-12-04", 0.1)],
+    "CAN": [("2026-12-04", 0.04)],
 }
 
 EODHD_BASE = "https://eodhd.com/api"
@@ -144,6 +153,17 @@ def split_adjust(symbol, trade_date, price):
         if trade_date < eff:
             price = price / ratio
     return round(price, 6)
+
+
+def resplit(fills):
+    """把每一列的 split_adj_price 依現行 SPLITS 從原始 price 重算。回傳改動的列數。"""
+    n = 0
+    for f in fills:
+        new = split_adjust(f.get("underlying") if f.get("is_option") else f["symbol"], f["date"], f["price"])
+        if abs((f.get("split_adj_price") or 0.0) - new) > 1e-9:
+            f["split_adj_price"] = new
+            n += 1
+    return n
 
 
 def split_adjust_qty(symbol, trade_date, qty):
@@ -1507,6 +1527,7 @@ def cmd_ingest(args):
     # 2026-10-30: 當日拉的分筆 + 隔日拉的彙總（股數不等、五欄 key 配不上）→ 同組只留彙總；
     # 對不上的混合組列在 partials_uncertain，不動（見 dedup_partials）。
     final, p_merged, p_uncertain, _, _ = dedup_partials(list(existing.values()))
+    resplit(final)                      # 已存的列也跟上 SPLITS（表裡新增分割後，舊成交的價格口徑才會一致）
     save_fills(final, args.ledger)
     _emit({"fetched": len(incoming), "new": added, "merged_exec_time": merged,
            "merged_partials": len(p_merged),
@@ -1941,6 +1962,44 @@ def _brief_min(f):
                                   "model", "effort")}
 
 
+def cmd_split_audit(args):
+    """分割口徑稽核：① SPLITS 對照 yfinance 的分割紀錄（每檔自第一筆成交起）② 已存列的 split_adj_price 是否等於重算值。
+    有缺漏或不一致 exit 2；`--fix` 只重算已存的列（SPLITS 缺的要手動補進程式碼，輸出會印出該貼的那一行）。
+    `--recent-days N` 只查近 N 天有成交的代號（runner 每週用，省時間）。"""
+    import yfinance as yf
+    fills = load_fills(args.ledger)
+    today = args.asof or date.today().isoformat()
+    first, last = {}, {}
+    for f in fills:
+        s = (f.get("underlying") if f.get("is_option") else f["symbol"]) or f["symbol"]
+        first[s] = min(first.get(s, f["date"]), f["date"]); last[s] = max(last.get(s, f["date"]), f["date"])
+    syms = sorted(first)
+    if args.recent_days:
+        cut = (date.fromisoformat(today) - timedelta(days=args.recent_days)).isoformat()
+        syms = [s for s in syms if last[s] >= cut]
+    missing, extra, failed = {}, {}, []
+    for s in syms:
+        try:
+            sp = yf.Ticker(s.replace(".", "-")).splits
+        except Exception:  # noqa: BLE001
+            failed.append(s); continue
+        yfs = {str(d.date()): float(v) for d, v in (sp.items() if sp is not None else []) if str(d.date()) > first[s]}
+        have = {eff: ratio for eff, ratio in SPLITS.get(s.upper(), [])}
+        miss = [(d, r) for d, r in sorted(yfs.items()) if not any(abs((date.fromisoformat(d) - date.fromisoformat(e)).days) <= 3 and abs(r - q) / r < 0.01 for e, q in have.items())]
+        ext = [(e, q) for e, q in sorted(have.items()) if e > first[s] and not any(abs((date.fromisoformat(d) - date.fromisoformat(e)).days) <= 3 for d in yfs)]
+        if miss: missing[s] = miss
+        if ext: extra[s] = ext
+    probe = [dict(f) for f in fills]
+    stale = resplit(probe)
+    fixed = 0
+    if args.fix and stale:
+        fixed = resplit(fills); save_fills(fills, args.ledger)
+    _emit({"symbols_checked": len(syms), "yfinance_failed": failed,
+           "missing_in_SPLITS": {s: [f'"{s}": [' + ", ".join(f'("{d}", {r})' for d, r in v) + "]," for _ in [0]][0] for s, v in missing.items()},
+           "in_SPLITS_not_in_yfinance": extra, "stale_rows": stale, "rows_fixed": fixed})
+    return 2 if (missing or extra or (stale and not fixed)) else 0
+
+
 def _build_parser():
     p = argparse.ArgumentParser(description="Trade ledger — fill attribution & alpha scoring")
     p.add_argument("--ledger", default=str(DEFAULT_LEDGER))
@@ -1988,6 +2047,9 @@ def _build_parser():
 
     sub.add_parser("snapshot-orders", help="record currently resting orders (run each briefing)")
 
+    sa = sub.add_parser("split-audit", help="SPLITS 對照 yfinance 分割紀錄＋已存列口徑；有缺漏 exit 2")
+    sa.add_argument("--fix", action="store_true", help="重算已存列的 split_adj_price")
+    sa.add_argument("--recent-days", type=int, default=0, help="只查近 N 天有成交的代號")
     i = sub.add_parser("ingest", help="pull fills from broker history into the ledger")
     i.add_argument("--range", dest="date_range", default="ly",
                    help="today|1w|1m|2m|mtd|ytd|ly (default ly)")
@@ -2055,6 +2117,7 @@ def main(argv=None):
         handler = {
             "snapshot-orders": cmd_snapshot_orders,
             "ingest": cmd_ingest,
+            "split-audit": cmd_split_audit,
             "dedup-partials": cmd_dedup_partials,
             "backfill-origin": cmd_backfill_origin,
             "score": cmd_score,
