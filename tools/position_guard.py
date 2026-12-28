@@ -997,7 +997,31 @@ def build_state(*, sync_alerts=False):
         s = _score(r["symbol"], mkt.get(r["symbol"]), r.get("rev_up_30d"), r.get("rev_down_30d"), None, _pin(r["symbol"]))
         if s is not None:
             held_scores.append((s, r["symbol"]))
-    bench_scores, bench_all = [], []
+    # 2026-12-28 /trade-review：候補要先過 R35 才算 streak。12/16 CRM、12/17 SNPS、12/23 TWLO 三張 R29d 旗標全因 ATI 的
+    # 12 個月 EV（+5.6～+8.3%）不過門檻（19%）而不換，是 10/21–29 PAYC／ZS 之後第二次「到期只能寫理由」的零資訊量缺口。
+    # 改法：候補的 365 日 EV（ev-ledger 最近一筆，預測日 ≤ R29D_EV_MAX_AGE 天）換算到今日收盤 ≥ 基準 hurdle + 10pp 才進換手比較；
+    # 沒有新鮮 EV → 列 needs_ev（不進比較、不推 streak），EV 不過 → 列 r35_fail。只改比較資格，不改門檻與分數。
+    R29D_EV_MAX_AGE = 30
+    hurdle_cfg = _load_json(ROOT / "research" / "benchmark-hurdles.json", {"hurdle_12m_pct": {"VOO": 9.0}, "margin_pp": 10.0})
+    ev_rows = []
+    try:
+        ev_rows = [json.loads(ln) for ln in (ROOT / "research" / "ev-ledger.jsonl").read_text().splitlines() if ln.strip()]
+    except Exception:  # noqa: BLE001
+        pass
+
+    def _r35(sym, last_px):
+        """回 (status, ev_pct_now, hurdle_pct)：status ∈ pass / fail / needs_ev。"""
+        etf = next((e for e, m in SECTOR_ETF.items() if sym in m), "VOO")
+        need = float(hurdle_cfg.get("hurdle_12m_pct", {}).get(etf, hurdle_cfg.get("hurdle_12m_pct", {}).get("VOO", 9.0))) + float(hurdle_cfg.get("margin_pp", 10.0))
+        fresh = [r for r in ev_rows if r.get("ticker") == sym and int(r.get("horizon_days") or 0) >= 300 and r.get("ev_price") and r.get("forecast_date")
+                 and (today - dt.date.fromisoformat(str(r["forecast_date"])[:10])).days <= R29D_EV_MAX_AGE]
+        if not fresh or not last_px:
+            return "needs_ev", None, need
+        r = max(fresh, key=lambda x: str(x["forecast_date"]))
+        ev_now = round((float(r["ev_price"]) / float(last_px) - 1) * 100, 1)
+        return ("pass" if ev_now >= need else "fail"), ev_now, need
+
+    bench_scores, bench_all, bench_r35 = [], [], {}
     for b in bench:
         up_, down_, n_ = _rev_n(b)
         s = _score(b, mkt.get(b), up_, down_, n_, _pin(b))
@@ -1012,10 +1036,20 @@ def build_state(*, sync_alerts=False):
         # 10/21 PAYC、10/28–29 ZS 三次「到期」全是 0↑:0↓ 的名字靠 RS90 + 斜率項拿 68–75 分，三次都只能寫旗標不換 = 零資訊量的缺口。
         if not ((up_ or 0) > (down_ or 0)):
             continue
+        st35, ev_now, need = _r35(b, mb.get("last"))
+        bench_r35[b] = {"status": st35, "ev_pct_now": ev_now, "hurdle_pct": need, "score": s}
+        if st35 != "pass":
+            continue
         hurdle = R29D_GAP * (2 if b in exits_60d else 1)
         bench_scores.append((s, b, hurdle, up_, down_))
     rotation = {"asof": today.isoformat(), "weakest": None, "top_bench": None, "gap": None, "streak": rot.get("streak", 0), "last_swap": rot.get("last_swap"), "due": False}
     rotation["bench_all"] = sorted(bench_all, key=lambda x: -x["score"])
+    rotation["bench_r35"] = bench_r35
+    rotation["needs_ev"] = sorted(b for b, v in bench_r35.items() if v["status"] == "needs_ev")
+    if held_scores and not bench_scores and rot.get("last_check") != today.isoformat():
+        # 沒有任何候補過 R35 → 比較不成立，streak 歸零（不讓舊 streak 掛著等某天有人過門檻就立刻「到期」）
+        rot["streak"] = 0
+        rot["last_check"] = today.isoformat()
     if held_scores and bench_scores:
         w_s, w_sym = min(held_scores)
         b_s, b_sym, hurdle, b_up, b_dn = max(bench_scores)
@@ -1277,6 +1311,14 @@ def render_table(state):
         lines += ["", f"**R29d 輪動：** 最弱在倉 {rt['weakest']['symbol']}（{rt['weakest']['score']}）vs 候補最強 {rt['top_bench']['symbol']}（{rt['top_bench']['score']}，rev {rt['top_bench']['rev']}）差 {rt['gap']}（門檻 {rt['top_bench']['hurdle']:g}）｜連續 {rt['streak']}/10 日｜上次換手 {rt.get('last_swap') or '—'}"
                   + ("｜**到期**" if rt.get("due") else "")
                   + "；候補排名 " + "、".join(f"{x['symbol']} {x['score']}" for x in rt.get("bench_ranked", []))]
+    if rt.get("bench_r35") and not rt.get("top_bench"):
+        lines += ["", "**R29d 輪動：** 無候補過 R35（12 個月 EV ≥ 基準門檻 + 10pp），不比較、streak 歸零（2026-12-28）；候補 R35 狀態 "
+                  + "、".join(f"{s} {('EV ' + ('%+.1f' % v['ev_pct_now']) + '%／' + ('%g' % v['hurdle_pct']) + '% ✗') if v['status'] == 'fail' else ('無新鮮 EV' if v['status'] == 'needs_ev' else '✓')}"
+                             for s, v in rt["bench_r35"].items())]
+    elif rt.get("bench_r35"):
+        fails = {s: v for s, v in rt["bench_r35"].items() if v["status"] != "pass"}
+        if fails:
+            lines += ["", "R29d 候補未過 R35（不進比較）：" + "、".join(f"{s} {('EV %+.1f%%／%g%%' % (v['ev_pct_now'], v['hurdle_pct'])) if v['status'] == 'fail' else '無新鮮 EV'}" for s, v in fails.items())]
     pl = state.get("pool") or {}
     if pl.get("cap"):
         mt = pl.get("maintain") or {}
