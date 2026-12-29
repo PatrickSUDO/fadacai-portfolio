@@ -8,7 +8,8 @@ briefing 的判斷類待辦過去寫「要照做請回一聲；沒回明天 defe
           ✅ 清倉／減碼（不 defer）→ trade_ledger.py rule-flag --action exit|trim（動作由旗標 reason 推：含「減碼」且無「清倉」→ trim，否則 exit）
           ⏭ defer 一次 → MM/DD      → trade_ledger.py defer --to <原 deadline 後第一個交易日>
         同一旗標同一天只送一次（briefing-out/cache/tg-decisions-pending.json）。forced 旗標不送（那是減 1/3 或撤旗，不是 defer 與否）。
-  poll  getUpdates long poll（timeout 50 秒），只收本人 chat 的 callback_query → 寫裁決 → answerCallbackQuery（手機跳一行提示）
+  poll  getUpdates long poll（timeout 50 秒），只收本人 chat 的 callback_query（另收本人的文字訊息：傳代號 = 下單前檢查、
+        回覆「你自己下的單」通知 = 把理由記進 journal，見 tools/manual_check.py） → 寫裁決 → answerCallbackQuery（手機跳一行提示）
         → editMessageText 把原訊息改成「✅ 已裁決：…」且不帶鍵盤（按鈕消失）。每筆記 research/tg-decisions.jsonl。
         offset 存 briefing-out/cache/tg-offset.json；處理失敗也前進 offset（寧可漏一次、不重複寫兩次 defer）。
 
@@ -388,6 +389,71 @@ def handle_decision(cq_id: str, chat_id: str, mid, dec_id: str, key: str, orig: 
     tg.edit(chat_id, mid, f"{orig}\n\n{line}", keep_keyboard=keep)
 
 
+# ── 文字訊息：下單前查代號、回覆手動單通知寫理由（tools/manual_check.py，2026-12-29）────────
+MANUAL_STATE = ROOT / "briefing-out" / "cache" / "manual-check.json"
+PRE_PREFIX_RE = re.compile(r"^[買查]\s*([A-Za-z.]{1,6}(?:[\s,、]+[A-Za-z.]{1,6}){0,3})$")
+PRE_UPPER_RE = re.compile(r"^([A-Z.]{1,6}(?:[\s,、]+[A-Z.]{1,6}){0,3})$")
+
+
+def known_tickers() -> set:
+    """持倉、候補、左側名單、價格警報裡出現過的代號。只傳代號（沒有「買／查」）時要在這裡面才查，免得「OK」「AI」也回一則。"""
+    out = {p.get("symbol") for p in load_json(ROOT / "research" / "position-state.json", {}).get("positions") or []}
+    out |= set((load_json(ROOT / "research" / "leftside-list.json", {}) or {}).get("members") or {})
+    out |= {a.get("symbol") for a in load_json(ROOT / "research" / "price-alerts.json", {}).get("alerts") or []}
+    b = load_json(ROOT / "research" / "bench.json", {})
+    for k in ("L1", "L2", "parked"):
+        v = b.get(k) or []
+        out |= set(v) if isinstance(v, dict) else {x.get("ticker") if isinstance(x, dict) else x for x in v}
+    return {str(t).upper() for t in out if t}
+
+
+def parse_tickers(text: str, known: set | None = None) -> list[str]:
+    """「買 FN AMD」「查 fn,amd」→ 一律查；只傳「FN」→ 代號在已知名單裡才查。最多 4 檔、去重。其他文字回空清單（不理會）。"""
+    t = text.strip()
+    m, bare = PRE_PREFIX_RE.match(t), False
+    if not m:
+        m, bare = PRE_UPPER_RE.match(t), True
+    if not m:
+        return []
+    out = list(dict.fromkeys(x.upper() for x in re.split(r"[\s,、]+", m.group(1)) if x))[:4]
+    if bare:
+        known = known_tickers() if known is None else known
+        out = [x for x in out if x in known]
+    return out
+
+
+def handle_text(msg: dict, chat_id: str, a, tg: "TG") -> str:
+    """只收本人私訊。①回覆「你自己下的單」通知 → 那句話當理由記進當天 journal；②代號 → 背景跑下單前檢查、結果另傳一則。"""
+    from_id, msg_chat = str((msg.get("from") or {}).get("id", "")), str((msg.get("chat") or {}).get("id", ""))
+    text = (msg.get("text") or "").strip()
+    if from_id != chat_id or msg_chat != chat_id or not text:
+        return "ignored"
+    live = Path(a.state_dir) == DEFAULT_STATE_DIR and not getattr(a, "fake_updates", None)
+    reply_mid = str((msg.get("reply_to_message") or {}).get("message_id") or "")
+    if reply_mid and reply_mid in (load_json(MANUAL_STATE, {}).get("notices") or {}):
+        if not live:
+            print(f"[manual reason mid={reply_mid}] {text}")
+            return "reason"
+        r = subprocess.run([sys.executable, str(TOOLS / "manual_check.py"), "reason", "--mid", reply_mid, f"--text={text}"],
+                           capture_output=True, text=True, timeout=60, cwd=str(ROOT))
+        ok = r.returncode == 0
+        append_log(a.log, {"event": "manual_reason", "mid": reply_mid, "ok": ok, "out": (r.stdout or r.stderr)[-200:]})
+        sb.send_telegram_message("已記進當天日誌。" if ok else "理由沒記到，請在 session 裡再說一次。")
+        return "reason"
+    tickers = parse_tickers(text)
+    if not tickers:
+        return "ignored"
+    if not live:
+        print(f"[manual pre] {' '.join(tickers)}")
+        return "pre"
+    uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    out = open(ROOT / "briefing-out" / "manual-check.log", "a")
+    subprocess.Popen([uv, "run", "--directory", str(TOOLS), "python3", str(TOOLS / "manual_check.py"), "pre", *tickers, "--telegram"],
+                     cwd=str(ROOT), stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+    append_log(a.log, {"event": "manual_pre", "tickers": tickers})
+    return "pre"
+
+
 # ── 自動執行（evening_pass.sh）的手機開關 ─────────────────────────────────────
 PLAN_JSON = ROOT / "briefing-out" / "cache" / "auto-exec-plan.json"
 NOTICE_LEAD_MIN = (60, 22)              # 收盤前 60 到 22 分鐘送預告（平常日 15:00–15:38；半天交易日 12:00–12:38）
@@ -704,7 +770,7 @@ def cmd_poll(a) -> int:
         off = load_json(offset_path, {}).get("offset", 0)
         try:
             updates = sb.tg_api("getUpdates", {"offset": off, "timeout": a.timeout,
-                                               "allowed_updates": ["callback_query"]},
+                                               "allowed_updates": ["callback_query", "message"]},
                                 timeout=a.timeout + 15)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             # 網路瞬斷（11/5 12:20 ET「Connection reset by peer」）：60 秒後 launchd 會再跑，不印整段 traceback
@@ -724,6 +790,13 @@ def cmd_poll(a) -> int:
         new_off = max(new_off, int(u.get("update_id", 0)) + 1)
         cq = u.get("callback_query")
         if not cq:
+            if u.get("message"):                    # 文字訊息：查代號／回覆寫理由；失敗只記 log，不影響按鈕
+                try:
+                    if handle_text(u["message"], chat_id, a, tg) != "ignored":
+                        handled += 1
+                except Exception as e:  # noqa: BLE001
+                    append_log(a.log, {"event": "error", "data": "text", "error": str(e)})
+                    print(f"[poll] text handler error: {e}", file=sys.stderr)
             continue
         try:
             handle_callback(cq, chat_id, a, tg)

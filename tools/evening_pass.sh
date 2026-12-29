@@ -82,11 +82,17 @@ log "guard --sync-alerts"
 perl -e 'alarm shift; exec @ARGV' 600 uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/position_guard.py" --sync-alerts --render-plan >> "$LOG" 2>&1 || log "guard exit $?（2 = 有缺口，正常；其他 = 沒跑完，auto_exec 會因持倉資料過舊拒絕執行）"
 
 FLAG=""; [[ "$PASS" == "preclose" ]] && FLAG="--preclose"
+# 2026-12-29：journal 成交段用剛 ingest 的成交重寫
+python3 "$SCRIPT_DIR/journal_stub.py" "$ET_DATE" --refresh >> "$LOG" 2>&1 || log "journal_stub failed (non-fatal)"
+
 log "auto_exec --execute $FLAG"
 LAST=0; (( 10#$(date +%H%M) >= 10#$LAST_CALL )) && LAST=1
 AUTO_EXEC_LAST_CALL=$LAST AUTO_EXEC_LIVE=1 uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/auto_exec.py" --execute $FLAG >> "$LOG" 2>&1
 RC=$?
 log "auto_exec rc=${RC}（5 = 資料不是這一輪的，沒下單；6 = 用戶按暫停）｜ET ${ET_DATE} ${ET_HM}"
+# 2026-12-29：你自己在 App 下的個股買單對 R40／旗標／買方鎖／緩衝（擋不了，只能當天講）。放在機械單之後：收盤前那輪不佔下單時間
+perl -e 'alarm shift; exec @ARGV' 120 uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/manual_check.py" scan >> "$LOG" 2>&1 \
+  || log "manual_check rc=$?（2 = 有手動單超出規則，已發 Telegram；其他 = 沒跑完，non-fatal）"
 # 2026-10-23（10/22 close pass 案）：資料不可用時不寫 marker，下一個 5 分鐘 tick 重試；過了最後重試時間才放棄並通知。
 if [[ "$RC" == "5" && "$LAST" == "0" && "$FORCE_RUN" != "1" ]]; then
   log "資料不可用，未到最後重試（${LAST_CALL}）→ 不寫 marker，下個 tick 重試"

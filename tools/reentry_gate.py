@@ -112,6 +112,7 @@ INFLIGHT_MAX_MIN = 15
 FUND_PREFIX = "fund-"                    # 現金不夠買滿起手倉時問「要不要賣停泊 ETF 補足」的卡（2026-12-21）
 SHRINK_ASK_RATIO = 0.5                   # 現金只夠買不到原訂股數的一半 → 不悄悄縮單，改送卡。FN 12/8：卡片寫 6 股、現金只夠 3 股就只買了 3 股
 CARD_PREFIXES = ("reentry-", "entry-")     # 本閘門開的決定卡：撿回＝reentry-，觀察警報的新名字＝entry-
+CARD_BUY_MAX_DAYS = 7                    # 按了「買」的卡片最多等幾個日曆天；期間每天用即時價重判，到期還掛不出去就作廢、不追價
 TICKER_RE = re.compile(r"^[A-Z.]{1,6}$")   # 排除 ^VIX 這類指數
 EV_SPOT_DROP_STALE = 0.15                # 股價比 EV 預測當時低超過 15% → EV 視為過期、當晚重算（跌這麼多通常有新消息；
                                          # 不擋的話「跌越多、EV% 越漂亮」會讓舊 EV 自動去接刀）。往上漲不用擋——漲了 EV% 自然變小。
@@ -194,6 +195,29 @@ def candidates(today: date) -> dict:
                    "thesis_id": None, "source": "watch", "alert_id": aid, "note": a.get("note"),
                    "exit_date": a.get("created"), "expires": a.get("expires")}
     return out
+
+
+def with_card_cands(cands: dict, state: dict) -> list[dict]:
+    """還沒結案的決定卡（open／answered）對應的名字留在候選裡，直到卡片結案。
+    2026-12-28：SITM／FLEX／FORM 按了「買」之後掉出左側名單，觀察警報被收走 → 不再是候選 → 沒有任何流程接手，
+    卡片停在 answered 12 個交易日。送卡當下的候選條件存在 state 的 `card_cand`，名字離開名單時從這裡接回來。
+    接不回來的（沒有存檔）回傳清單，由 scan／live 的輸出列出，不默默消失。"""
+    lost = []
+    for d in jload(DECISIONS, {"decisions": []}).get("decisions", []):
+        tk = (d.get("ticker") or "").upper()
+        if not d.get("id", "").startswith(CARD_PREFIXES) or d.get("status") not in ("open", "answered") or not tk or tk in cands:
+            continue
+        st = state.get("tickers", {}).get(tk, {})
+        if st.get("retired"):
+            continue
+        cc = st.get("card_cand") or {}
+        if cc.get("card_id") == d["id"] and cc.get("exit"):
+            cands[tk] = {**{k: v for k, v in cc.items() if k != "card_id"}, "orphan": True}
+        else:
+            lost.append({"id": d["id"], "ticker": tk, "status": d["status"],
+                         "why": "這檔已不在候選名單、也沒有送卡當時的條件可接回；按了「買」的 "
+                                f"{CARD_BUY_MAX_DAYS} 天後自動作廢，要買請重新設觀察警報"})
+    return lost
 
 
 def held_of(pos: dict) -> set:
@@ -691,9 +715,23 @@ def apply_answers(state: dict, cands: dict, today: date, dry: bool) -> list[dict
             st.update(snooze_until=(today + timedelta(days=SNOOZE_DEFAULT_DAYS)).isoformat(), snooze_why="卡片過期未按", handled=d["id"])
             out.append({"id": d["id"], "result": "過期未按 → 14 天內不再問"})
             continue
+        ans = d.get("answer") or {}
+        if d["status"] == "answered" and ans.get("key") == "buy" and not st.get("auto_order"):
+            age = (today - date.fromisoformat((ans.get("at") or today.isoformat())[:10])).days
+            funding = any(x.get("id", "").startswith(FUND_PREFIX) and x.get("ticker") == tk and x.get("status") in ("open", "answered")
+                          for x in data.get("decisions", []))     # 補足卡還開著＝正在等你決定怎麼付錢，不作廢
+            if age > CARD_BUY_MAX_DAYS and not funding:             # 按了買卻一直掛不出去：不無限期留著、也不追價
+                note = (f"按「買」後 {age} 天，即時價都沒回到可買條件 → 卡片作廢、不追價；"
+                        f"{SNOOZE_DEFAULT_DAYS} 天內不再問")
+                if not dry:
+                    run([sys.executable, str(TOOLS / "decision_ledger.py"), "done", "--id", d["id"], "--note", f"reentry_gate：{note}"], timeout=60)
+                    st.update(handled=d["id"], snooze_until=(today + timedelta(days=SNOOZE_DEFAULT_DAYS)).isoformat(), snooze_why="買卡逾期作廢")
+                    st.pop("card_cand", None)
+                out.append({"id": d["id"], "key": "buy", "result": ("dry-run：" if dry else "") + note})
+                continue
         if d["status"] != "answered" or st.get("handled") == d["id"]:
             continue
-        key, note = (d.get("answer") or {}).get("key"), None
+        key, note = ans.get("key"), None
         if dry:
             out.append({"id": d["id"], "key": key, "result": "dry-run"})
             continue
@@ -726,7 +764,10 @@ def scan(a) -> int:
     network, dry = not a.no_network, a.dry_run
     state = jload(STATE, {"tickers": {}})
     cands = candidates(today)
+    with_card_cands(cands, state)                    # 先接回：撤條目要知道這檔原本是觀察警報還是撿回
     applied = apply_answers(state, cands, today, dry)
+    cands = candidates(today)                        # apply 可能剛結掉卡片（作廢／撤條目）→ 重組一次，結案的不再接回
+    orphan_cards = with_card_cands(cands, state)
     pos = jload(POS_STATE, {})
     manual = {}
     for kv in (a.prices or "").split(","):
@@ -788,7 +829,8 @@ def scan(a) -> int:
                 row["decision_id"] = c["id"]
                 asked.append({"id": c["id"], "result": res})
                 if not dry and res == "opened":
-                    st.update(asked_key=ask_key, last_asked=today.isoformat(), wait_to=c.get("wait_to"))
+                    st.update(asked_key=ask_key, last_asked=today.isoformat(), wait_to=c.get("wait_to"),
+                              card_cand={**cands[tk], "card_id": c["id"]})
                 if dry:
                     row["card_preview"] = c
         if not dry:
@@ -798,12 +840,13 @@ def scan(a) -> int:
     disabled = disable_reentry_alerts(dry)
     out = {"asof": today.isoformat(), "generated_at": datetime.now(ET).isoformat(timespec="seconds"), "calibration": cal,
            "auto_buy": AUTO_BUY, "rows": rows, "queue": queue, "asked": asked, "applied": applied,
-           "alerts_disabled": disabled, "dry_run": dry}
+           "orphan_cards": orphan_cards, "alerts_disabled": disabled, "dry_run": dry}
     if not dry:
         jsave(OUT, out)
         jsave(STATE, state)
     print(json.dumps(out if a.json else {"asof": out["asof"], "states": {r["ticker"]: f"{r['state']}｜{r['why']}" for r in rows},
-                                         "queue": queue, "asked": asked, "applied": applied, "alerts_disabled": disabled},
+                                         "queue": queue, "asked": asked, "applied": applied, "orphan_cards": orphan_cards,
+                                         "alerts_disabled": disabled},
                      ensure_ascii=False, indent=2))
     return 0
 
@@ -814,6 +857,7 @@ def cmd_live(a) -> int:
     today = date.fromisoformat(a.asof) if a.asof else today_et()
     state = jload(STATE, {"tickers": {}})
     cands, pos, cal = candidates(today), jload(POS_STATE, {}), calibration()
+    orphan_cards = with_card_cands(cands, state)
     prices = {}
     for kv in (a.prices or "").split(","):
         if "=" in kv:
@@ -963,6 +1007,7 @@ def cmd_live(a) -> int:
                          "steps": f"先賣 {fund['shares']} 股 {fund['symbol']}（day 限價單，價格用即時買價），get_orders 確認成交後才掛這張買單；"
                                   "沒成交就不買（不開槓桿），補足卡保留、明天再判"}} if mode == "fund" else {}),
         })
+    skipped += [{"ticker": o["ticker"], "state": "orphan-card", "why": f"卡片 {o['id']}（{o['status']}）：{o['why']}"} for o in orphan_cards]
     print(json.dumps({"asof": today.isoformat(), "orders": orders, "skipped": skipped, "no_price": watch,
                       "cash_headroom_after": round(head, 2),
                       "verify": "下單後先用 get_orders 查該單 state。ORDER-REJECTED／已取消 = 下單失敗：抄 reject_msg、標「⚠️ 自動下單失敗」、"
@@ -1003,7 +1048,9 @@ def cmd_clear_order(a) -> int:
 def cmd_apply(a) -> int:
     state = jload(STATE, {"tickers": {}})
     today = today_et()
-    res = apply_answers(state, candidates(today), today, a.dry_run)
+    cands = candidates(today)
+    with_card_cands(cands, state)
+    res = apply_answers(state, cands, today, a.dry_run)
     if not a.dry_run:
         jsave(STATE, state)
     print(json.dumps({"applied": res}, ensure_ascii=False, indent=2))
@@ -1023,6 +1070,11 @@ def cmd_status(_a) -> int:
         print(f"  {r['ticker']:5s} {r['state']:13s} 收 {r.get('close')}｜{ref}{ev}｜{r['why']}{auto}")
     if d.get("queue"):
         print("待跑 EV：" + "、".join(d["queue"]))
+    for o in d.get("orphan_cards") or []:
+        print(f"  ⚠️ {o['ticker']:5s} 卡片 {o['id']}（{o['status']}）{o['why']}")
+    for x in d.get("applied") or []:
+        if "作廢" in str(x.get("result")):
+            print(f"  卡片 {x['id']}：{x['result']}")
     return 0
 
 
@@ -1145,6 +1197,36 @@ def selftest(_a) -> int:
     _c = fund_card("FN", 7, 3, 310.0, 1150.0, parking_source(_pos, _r, 1020.0), date(2026, 12, 21))
     assert _c["id"] == "fund-fn-20261221" and len(_c["options"]) == 3 and "賣 VOO 補足" in _c["options"][0]
     assert len(fund_card("FN", 6, 1, 310.0, 400.0, parking_source(_pos, _r, 1460.0), date(2026, 12, 21))["options"]) == 2
+    # 2026-12-28 SITM／FLEX／FORM 案：按了「買」的卡片，名字掉出名單後要留在候選；7 天掛不出去作廢
+    import tempfile  # noqa: PLC0415
+    global DECISIONS  # noqa: PLW0603
+    _keep = DECISIONS
+    with tempfile.TemporaryDirectory() as _td:
+        DECISIONS = Path(_td) / "decisions.json"
+        _d = lambda i, tk, st, at=None: {"id": i, "ticker": tk, "status": st, "history": [],  # noqa: E731
+                                         **({"answer": {"key": "buy", "label": "買起手倉 2 股 @10.00", "at": at}} if at else {})}
+        jsave(DECISIONS, {"decisions": [_d("entry-FORM-20261210", "FORM", "answered", "2026-12-10T12:00:00-05:00"),
+                                        _d("entry-SITM-20261204", "SITM", "answered", "2026-12-04T12:00:00-05:00"),
+                                        _d("entry-FLEX-20261210", "FLEX", "done", "2026-12-10T12:00:00-05:00"),
+                                        _d("other-XYZ", "XYZ", "open")]})
+        _wc = {"exit": 10.0, "level": 10.0, "dir": "below", "source": "watch", "alert_id": "FORM-ls-watch", "thesis_id": None}
+        _st = {"tickers": {"FORM": {"card_cand": {**_wc, "card_id": "entry-FORM-20261210"}},
+                           "FLEX": {"card_cand": {**_wc, "card_id": "entry-FLEX-20261210"}}}}
+        _cands = {}
+        _lost = with_card_cands(_cands, _st)
+        assert set(_cands) == {"FORM"} and _cands["FORM"]["orphan"] and _cands["FORM"]["alert_id"] == "FORM-ls-watch", _cands
+        assert [x["ticker"] for x in _lost] == ["SITM"], _lost          # 沒存條件的列出來；已結案的 FLEX、別的卡不管
+        _have = {"FORM": {"exit": 1.0}}
+        assert with_card_cands(_have, _st) == _lost and _have["FORM"] == {"exit": 1.0}      # 還在名單裡的不覆寫
+        _ap = apply_answers(_st, _cands, date(2026, 12, 15), dry=True)   # 第 5 天：留給簡報掛單
+        assert not any("作廢" in str(x.get("result")) for x in _ap if x["id"] == "entry-FORM-20261210"), _ap
+        assert any(x["id"] == "entry-SITM-20261204" and "作廢" in x["result"] for x in _ap), _ap     # 第 11 天
+        _ap = apply_answers(_st, _cands, date(2026, 12, 18), dry=True)   # 第 8 天
+        assert any(x["id"] == "entry-FORM-20261210" and "作廢" in x["result"] for x in _ap), _ap
+        _st["tickers"]["FORM"]["auto_order"] = {"date": "2026-12-12"}    # 已掛出去的不作廢
+        _ap = apply_answers(_st, _cands, date(2026, 12, 28), dry=True)
+        assert not any(x["id"] == "entry-FORM-20261210" and "作廢" in str(x.get("result")) for x in _ap), _ap
+    DECISIONS = _keep
     print("selftest ok")
     return 0
 

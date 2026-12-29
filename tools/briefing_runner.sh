@@ -453,14 +453,17 @@ fi
 # ── Post-run mechanical checks（2026-09-14：散文規則被跳過的漏口改由 code 補）──
 TODAY="$(TZ=America/New_York date +%F)"   # briefing 檔名以美東交易日為準
 OUT_DIR="$LOG_DIR"
-# journal 缺檔 → 機械補檔（歸因/旗標稽核的資料層不能斷天）
-log "Post-run: journal stub if missing..."
-python3 "$SCRIPT_DIR/journal_stub.py" "$TODAY" >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
-  || log "journal_stub failed (non-fatal)"
 # auto_exec 乾跑對照：plan vs 實際單，有差異直推 Telegram（missed = 模型漏做；unplanned = 模型自判機械觸發）
 log "Post-run: auto_exec audit (plan vs actual)..."
 python3 "$SCRIPT_DIR/trade_ledger.py" snapshot-orders >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" || true
 python3 "$SCRIPT_DIR/trade_ledger.py" ingest --range today >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" || true
+# journal 缺檔 → 建骨架（歸因/旗標稽核的資料層不能斷天）；已存在 → 用最新成交帳重寫成交段（2026-12-29）
+log "Post-run: journal stub if missing / refresh fills..."
+python3 "$SCRIPT_DIR/journal_stub.py" "$TODAY" --refresh >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" \
+  || log "journal_stub failed (non-fatal)"
+# 你自己下的個股買單（不是系統掛的）對 R40／旗標／買方鎖／緩衝；每張單只講一次（2026-12-29）
+perl -e 'alarm shift; exec @ARGV' 120 uv run --directory "$SCRIPT_DIR" python3 "$SCRIPT_DIR/manual_check.py" scan \
+  >> "$LOG_DIR/launchd.log" 2>> "$LOG_DIR/launchd.err" || log "manual_check rc=$?（2 = 有手動單超出規則，已發 Telegram）"
 if ! AUDIT=$(python3 "$SCRIPT_DIR/auto_exec.py" --audit 2>&1); then
   printf '%s\n' "$AUDIT" >> "$LOG_DIR/launchd.log"
   printf '🧾 auto_exec 乾跑對照有差異（briefing_runner）\n%s\n→ 動作：missed = plan 該下的單今天沒下，請開 session 補；unplanned = 認列桶出現 plan 外賣單，查是不是模型自判觸發\n' "$AUDIT" \

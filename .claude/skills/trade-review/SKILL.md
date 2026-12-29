@@ -38,6 +38,8 @@ python3 tools/trade_ledger.py stats
 
 歸因鏈第 1 步除了 plan.md/journal 的單號，也讀 `order-registry.json` 的 `rule_ref`（`register-order` 登記的規則單，2026-09-14）；本期若仍有規則單被判 user，代表掛單時漏了 `register-order`，列為執行力缺口。
 
+**journal 缺口用工具數，不看骨架開頭那行字（2026-12-29）**：`python3 tools/journal_stub.py audit --since <期初>`（先跑完上面的 `backfill-origin`）。每天的 journal 骨架本來就是 hook 機械建的，簡報與互動 session 再把決策寫在下面，所以「是不是機械補檔」不是缺口。缺口只有 `no_reason`（不是系統規則單、當天手寫內容也沒提到那一檔的成交）與 `journal_missing`；逐筆列出、能從對話或簡報補的當場補，補不了的列執行缺口。用戶在 App 自己下的單另看當天 journal 的「你自己下的單」小節（`tools/manual_check.py` 當天記的 R40／旗標／緩衝事實與用戶回覆的理由）。
+
 **必報三個數字**（覆蓋率是本迴路的健康指標，要逐期往上走）：
 - 本期新增成交筆數
 - `attribution_coverage_journaled_pct`（有 journal 期間的 origin 覆蓋率）
